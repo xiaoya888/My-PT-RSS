@@ -6580,6 +6580,87 @@ def _tmdb_merged_airdates(cfg, tmdb_id):
     return {}
 
 
+def _tmdb_season_groups(cfg, tmdb_id, lang=None):
+    """TMDB「分季」剧集分组（episode group）：[{season, start, end, count, name}, ...]。
+
+    长番在 TMDB 主季表里往往只有 1 季，但另建了「分季」分组记录真实分季区间：
+    例 完美世界：第一季 1-26 … 第六季 235-286、第七季 287-338。
+    取不到 / 不是分季型分组返回 []。
+    """
+    tid = str(tmdb_id or "").strip()
+    if not tid:
+        return []
+    t = cfg.get("tmdb") or {}
+    api_key = (t.get("api_key") or "").strip()
+    if not api_key:
+        return []
+    lang = lang or t.get("language") or "zh-CN"
+    cache = _load_tmdb_cache()
+    ck = f"seasons:{tid}|{lang}"
+    now = time.time()
+    hit = cache.get(ck)
+    if isinstance(hit, dict) and isinstance(hit.get("groups"), list):
+        try:
+            if now - float(hit.get("ts") or 0) < _MERGED_SEASON_TTL:
+                return hit["groups"]
+        except Exception:
+            return hit["groups"]
+    groups = []
+    try:
+        r = _tmdb_get(cfg, f"https://api.themoviedb.org/3/tv/{tid}/episode_groups",
+                      {"api_key": api_key, "language": lang})
+        if r.status_code != 200:
+            return []
+        cand = []
+        for g in (r.json().get("results") or []):
+            nm = str(g.get("name") or "")
+            if "分季" in nm or re.search(r"season", nm, re.I):
+                cand.append(g)
+        # 优先名字带「分季」的分组
+        cand.sort(key=lambda g: 0 if "分季" in str(g.get("name") or "") else 1)
+        for g in cand:
+            r2 = _tmdb_get(cfg, f"https://api.themoviedb.org/3/tv/episode_group/{g.get('id')}",
+                           {"api_key": api_key, "language": lang})
+            if r2.status_code != 200:
+                continue
+            out = []
+            for grp in (r2.json().get("groups") or []):
+                nums = []
+                for e in (grp.get("episodes") or []):
+                    try:
+                        n = int(e.get("episode_number") or 0)
+                    except Exception:
+                        n = 0
+                    if n > 0:
+                        nums.append(n)
+                if not nums:
+                    continue
+                try:
+                    order = int(grp.get("order") or 0)
+                except Exception:
+                    order = 0
+                if order <= 0:
+                    order = len(out) + 1
+                out.append({
+                    "season": order,
+                    "start": min(nums),
+                    "end": max(nums),
+                    "count": len(nums),
+                    "name": str(grp.get("name") or ""),
+                })
+            if len(out) >= 2:
+                out.sort(key=lambda x: x["season"])
+                groups = out
+                break
+    except Exception as e:
+        log(f"TMDB 分季分组查询失败（{tid}）: {e}", "WARN", "TMDB")
+        return []
+    with _tmdb_lock:
+        cache[ck] = {"ts": now, "groups": groups}
+        _save_tmdb_cache(cache)
+    return groups
+
+
 def _norm_air_ok(aidates, ep, pub_ts):
     """折算出的绝对集号，其 TMDB 播出日期应与 RSS 发布时间接近，否则判为误折算。
 
@@ -6644,6 +6725,24 @@ def _tmdb_normalize_sub_episode(cfg, info, season, episode, title="", sub_title=
     tid = str(info.get("id") or "").strip()
     segments = _tmdb_merged_seasons(cfg, tid) if tid else []
     aidates = _tmdb_merged_airdates(cfg, tid) if tid else {}
+    groups = _tmdb_season_groups(cfg, tid) if tid else []
+    # 1) TMDB 有「分季」episode group 时优先按它换算（比按播出断档猜准）：
+    #    例 完美世界 第六季 235-286、第七季 287-338；标题写「第7季第3集」→ 287+3-1=289；
+    #    若标题里的集号本来就落在该季区间内（如 逆天邪神 第2季第69集），按绝对集号处理。
+    if groups:
+        g = next((x for x in groups if int(x.get("season") or 0) == sn), None)
+        if g:
+            gs = int(g.get("start") or 0)
+            ge = int(g.get("end") or 0)
+            cnt = max(1, int(g.get("count") or (ge - gs + 1)))
+            cand_abs = None
+            if 0 < ep <= cnt and ep < gs:
+                cand_abs = gs + ep - 1        # 季内集号
+            elif gs <= ep <= ge:
+                cand_abs = ep                 # 已经是绝对集号
+            if (cand_abs and 0 < cand_abs <= total
+                    and _norm_air_ok(aidates, cand_abs, pub_ts)):
+                return 1, cand_abs, True
     if segments and len(segments) >= sn:
         seg = segments[sn - 1]
         try:
