@@ -6665,6 +6665,16 @@ def _tmdb_normalize_sub_episode(cfg, info, season, episode, title="", sub_title=
         # 标题给的本来就是绝对集号（如第 190 集），只是季号被写成了 N
         if abs_ep > total and ep <= total and _norm_air_ok(aidates, ep, pub_ts):
             return 1, ep, True
+    # TMDB 只有第 1 季，但标题季号超出断档段数（如 完美世界 第6季第288集、
+    # 吞噬星空 S07E254）：这类发布组的季号自己一套，集号本身通常已是绝对集号。
+    # 必须有播出日期与 RSS 发布时间吻合才认，避免把季内集号（如 第6季第5集）当绝对集号。
+    if ep <= total and pub_ts and aidates:
+        try:
+            ad = str(aidates.get(str(int(ep))) or "").strip()[:10]
+        except Exception:
+            ad = ""
+        if ad and _norm_air_ok(aidates, ep, pub_ts):
+            return 1, ep, True
     return season, episode, False
 
 
