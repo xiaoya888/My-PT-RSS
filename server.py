@@ -2087,7 +2087,11 @@ def parse_episode(title, sub=None):
             episode = int(m.group(1))
             cut_at = m.start()
 
-    # 标题里显式写的季号（SxxExx 才有；第N集 / EP 不算）
+    # 标题里显式写的季号：SxxExx 自带，「第N季 / Season N」也认（如
+    # 「一念永恒 第4季第25集」的季号在「第25集」之外单独写），这样即便订阅
+    # 里没配 season 也能保留真实季号，交给 TMDB 口径校正。
+    if season is None:
+        season = detect_season(title)
     explicit_season = season
 
     # 3.5) 整季合集（Season Pack）：没有单集集号时，从「S04 / 第4季 / 全12集」取季号，
@@ -4738,12 +4742,29 @@ def run_once(force=False):
 
         sub_title = hit.get("title", "")
         key, season, episode = series_key(item["title"], hit)
+        cur_tmdb = sub_meta.get(sub_title)
+
+        # 季集口径校正：像「一念永恒 第4季第25集」这种季内集号，TMDB 只有第 1 季时
+        # 换算成第 1 季绝对集号（第190集）；TMDB 真有该季则保持原样。
+        norm_mapped = False
+        if episode is not None:
+            try:
+                ns, ne, norm_mapped = _tmdb_normalize_sub_episode(
+                    cfg, cur_tmdb, season, episode, item["title"], sub_title, item["title"])
+                if norm_mapped:
+                    season, episode = ns, ne
+            except Exception as e:
+                log(f"季集口径校正失败（{item['title'][:40]}）: {e}", "WARN", "订阅")
 
         # 模板/命名用的季号：订阅里配了季号就以订阅为准。
         # 原因：M-Team 的「吞噬星空 S07E254」是第 7 季按 S07 命名，但 ani-rss
         # 等工具按订阅的 season=1 归档成 Season 01 / 吞噬星空 S01E254。
         # 若这里照种子走，会在媒体库里分裂出 Season 07，Emby 会当成两部剧。
-        tpl_season = hit.get("season") if hit.get("season") not in (None, "") else season
+        # 走 TMDB 口径折算过时，以折算后的季号为准（如 第4季第25集 → 第1季第190集）。
+        if norm_mapped:
+            tpl_season = season
+        else:
+            tpl_season = hit.get("season") if hit.get("season") not in (None, "") else season
 
         # 整季合集（Season Pack）：没有单集集号，标题带裸 S04 / 全12集 / 合集 等。
         # 走「下载整包 → 逐集重命名 → 整理成 Season XX + 任务名带合集」的合集流程。
@@ -4787,7 +4808,6 @@ def run_once(force=False):
         # 注意：种子标题常常不写季（如「吞噬星空.Swallowed.Star.E254」→ season=None），
         # 而磁盘文件名是 ani-rss 规范化后的「吞噬星空 S01E254」→ season=1。
         # 若用元组精确比较就会漏判，所以季统一用 season_match 做通配比较。
-        cur_tmdb = sub_meta.get(sub_title)
         try:
             target_path = resolve_save_path(cfg, hit, item, tpl_season, episode, cur_tmdb)
         except Exception:
@@ -6442,6 +6462,175 @@ def _shift_collection_files(files, src_season, tgt_season, ep_offset):
     return out
 
 
+# ---------------------------------------------------------------- 订阅季集口径校正
+# 国产长期番常见：「第4季第25集」这种季内集号，而 TMDB 把它们全部并进第 1 季
+# （例如《一念永恒》TMDB 只有 1 季 200 集，实际第 4 季从第 166 集开始）。
+# 做法：TMDB 真有这一季就直接用；只有第 1 季时，用每集播出日期的断档
+# （≥60 天）切出实际季边界，把季内集号换算成第 1 季绝对集号，并用标题年份校验。
+_MERGED_SEASON_GAP_DAYS = 60
+_MERGED_SEASON_TTL = 7 * 86400
+_RE_TITLE_YEAR = re.compile(r"(?<!\d)(20[1-3]\d)(?!\d)")
+
+
+def _air_year(s):
+    try:
+        return int(str(s or "")[:4])
+    except Exception:
+        return 0
+
+
+def _tmdb_merged_seasons(cfg, tmdb_id, lang=None):
+    """TMDB 只有 1 季的长番：按各集播出日期间隔切出实际季边界。
+
+    返回 [{"season": 1, "start": 1, "end": 52, "first_air": ..., "last_air": ...}, ...]；
+    取不到（未配置 / 接口失败 / 没有集数据）返回 []。
+    """
+    t = cfg.get("tmdb") or {}
+    api_key = (t.get("api_key") or "").strip()
+    tid = str(tmdb_id or "").strip()
+    if not api_key or not tid:
+        return []
+    lang = lang or t.get("language") or "zh-CN"
+    cache = _load_tmdb_cache()
+    ck = f"merged:{tid}|{lang}"
+    now = time.time()
+    hit = cache.get(ck)
+    if isinstance(hit, dict) and isinstance(hit.get("seasons"), list):
+        try:
+            if now - float(hit.get("ts") or 0) < _MERGED_SEASON_TTL:
+                return hit["seasons"]
+        except Exception:
+            return hit["seasons"]
+    try:
+        r = _tmdb_get(cfg, f"https://api.themoviedb.org/3/tv/{tid}/season/1",
+                      {"api_key": api_key, "language": lang})
+        if r.status_code != 200:
+            return []
+        eps = r.json().get("episodes") or []
+    except Exception as e:
+        log(f"TMDB 单季分集查询失败（{tid}）: {e}", "WARN", "TMDB")
+        return []
+    points = []
+    for e in eps:
+        if not isinstance(e, dict):
+            continue
+        try:
+            n = int(e.get("episode_number") or 0)
+        except Exception:
+            continue
+        if n <= 0:
+            continue
+        ad = str(e.get("air_date") or "").strip()[:10]
+        dt = None
+        if ad:
+            try:
+                dt = datetime.strptime(ad, "%Y-%m-%d").date()
+            except Exception:
+                dt = None
+        points.append((n, ad, dt))
+    if not points:
+        return []
+    points.sort(key=lambda x: x[0])
+    segs = []
+    cur = None
+    prev_dt = None
+    for n, ad, dt in points:
+        new_seg = False
+        if cur is not None and dt is not None and prev_dt is not None:
+            try:
+                if (dt - prev_dt).days >= _MERGED_SEASON_GAP_DAYS:
+                    new_seg = True
+            except Exception:
+                pass
+        if cur is None or new_seg:
+            if cur is not None:
+                segs.append(cur)
+            cur = {"season": len(segs) + 1, "start": n, "end": n,
+                   "first_air": ad, "last_air": ad}
+        else:
+            cur["end"] = n
+            if ad:
+                if not cur.get("first_air"):
+                    cur["first_air"] = ad
+                cur["last_air"] = ad
+        if dt is not None:
+            prev_dt = dt
+    if cur is not None:
+        segs.append(cur)
+    with _tmdb_lock:
+        cache[ck] = {"ts": now, "seasons": segs}
+        _save_tmdb_cache(cache)
+    return segs
+
+
+def _tmdb_normalize_sub_episode(cfg, info, season, episode, title="", sub_title="", tname=""):
+    """把订阅条目校正为 TMDB 口径的 (season, episode)，返回 (season, episode, mapped)。
+
+    顺序：
+      1) TMDB 有对应季 → 原样（多季管理正常的剧不受影响）；
+      2) TMDB 只有第 1 季且标题写第 N 季（N>=2）→
+         - 标题带绝对集号（如「第190集」在换算越界时）直接归第 1 季；
+         - 否则按 TMDB 每集播出日期断档切出实际季边界，绝对集号 = 该季起始集 + 集号 - 1；
+           标题带年份时校验该季的播出年份区间覆盖该年份；
+         - 换算结果超出 TMDB 总集数则不换算。
+    """
+    try:
+        sn = int(season) if season not in (None, "") else None
+        ep = int(episode) if episode not in (None, "") else None
+    except Exception:
+        return season, episode, False
+    if sn is None or ep is None or sn < 2 or not isinstance(info, dict):
+        return season, episode, False
+    raw = info.get("seasons")
+    if not isinstance(raw, list) or not raw:
+        return season, episode, False
+    real = []
+    for x in raw:
+        if not isinstance(x, dict):
+            continue
+        try:
+            n = int(x.get("season_number") or 0)
+            c = int(x.get("episode_count") or 0)
+        except Exception:
+            continue
+        if n > 0:
+            real.append((n, c))
+    if not real:
+        return season, episode, False
+    if any(n == sn for n, _ in real):
+        return season, episode, False
+    if len(real) != 1 or real[0][0] != 1:
+        return season, episode, False
+    total = real[0][1] or int(info.get("number_of_episodes") or 0)
+    if total <= 0:
+        return season, episode, False
+
+    tid = str(info.get("id") or "").strip()
+    segments = _tmdb_merged_seasons(cfg, tid) if tid else []
+    if segments and len(segments) >= sn:
+        seg = segments[sn - 1]
+        try:
+            start = int(seg.get("start") or 0)
+        except Exception:
+            start = 0
+        abs_ep = start + ep - 1
+        if start > 0 and 0 < abs_ep <= total:
+            ok_year = True
+            ym = _RE_TITLE_YEAR.search(f"{title} {tname}")
+            if ym:
+                y = int(ym.group(1))
+                sy = _air_year(seg.get("first_air"))
+                ey = _air_year(seg.get("last_air")) or sy
+                if sy and ey and not (min(sy, ey) <= y <= max(sy, ey)):
+                    ok_year = False
+            if ok_year:
+                return 1, abs_ep, True
+        # 标题给的本来就是绝对集号（如第 190 集），只是季号被写成了 N
+        if abs_ep > total and ep <= total:
+            return 1, ep, True
+    return season, episode, False
+
+
 def _manual_tmdb_configured(cfg):
     t = cfg.get("tmdb") or {}
     return bool(t.get("enabled", True)) and bool((t.get("api_key") or "").strip())
@@ -7207,6 +7396,21 @@ def _preview_source_payload(cfg, items, dedupe=None):
     flt = cfg.get("filter") or {}
     out = []
     groups = {}
+    tmdb_infos = {}
+
+    def _hit_tmdb(s):
+        if not isinstance(s, dict):
+            return None
+        st = s.get("title") or ""
+        if st in tmdb_infos:
+            return tmdb_infos[st]
+        try:
+            info = tmdb_for_sub(cfg, s)
+        except Exception:
+            info = None
+        tmdb_infos[st] = info
+        return info
+
     for it in items:
         # 优先命中已启用的订阅；都没命中再看是不是命中了已停用的订阅
         hit = hit_idx = None
@@ -7226,6 +7430,17 @@ def _preview_source_payload(cfg, items, dedupe=None):
         # 预览解析也带上命中的订阅：这样 season / offset / season_offset
         # 才能生效（例如发布组用 S01E189 绝对集号时也能显示成第4季第24集）。
         parsed_series, season, episode = parse_episode(it["title"], hit)
+        # 订阅条目按 TMDB 口径校正季/集（如 第4季第25集 → 第1季第190集），
+        # 预览里的集号与「已下载」判断都和实际推送/改名一致。
+        if hit is not None and episode is not None:
+            try:
+                _ns, _ne, _mapped = _tmdb_normalize_sub_episode(
+                    cfg, _hit_tmdb(hit), season, episode, it["title"],
+                    hit.get("title") or "", it["title"])
+                if _mapped:
+                    season, episode = _ns, _ne
+            except Exception:
+                pass
         is_movie = guess_is_movie(it["title"], it.get("category") or "")
         pack = detect_season_pack(it["title"])
         is_pack = bool(pack)
