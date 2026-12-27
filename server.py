@@ -4750,7 +4750,8 @@ def run_once(force=False):
         if episode is not None:
             try:
                 ns, ne, norm_mapped = _tmdb_normalize_sub_episode(
-                    cfg, cur_tmdb, season, episode, item["title"], sub_title, item["title"])
+                    cfg, cur_tmdb, season, episode, item["title"], sub_title, item["title"],
+                    pub_ts=item.get("pub_ts"))
                 if norm_mapped:
                     season, episode = ns, ne
             except Exception as e:
@@ -6492,10 +6493,11 @@ def _tmdb_merged_seasons(cfg, tmdb_id, lang=None):
         return []
     lang = lang or t.get("language") or "zh-CN"
     cache = _load_tmdb_cache()
-    ck = f"merged:{tid}|{lang}"
+    ck = f"merged2:{tid}|{lang}"
     now = time.time()
     hit = cache.get(ck)
-    if isinstance(hit, dict) and isinstance(hit.get("seasons"), list):
+    if (isinstance(hit, dict) and isinstance(hit.get("seasons"), list)
+            and isinstance(hit.get("eps"), dict)):
         try:
             if now - float(hit.get("ts") or 0) < _MERGED_SEASON_TTL:
                 return hit["seasons"]
@@ -6557,13 +6559,47 @@ def _tmdb_merged_seasons(cfg, tmdb_id, lang=None):
             prev_dt = dt
     if cur is not None:
         segs.append(cur)
+    eps = {str(n): ad for n, ad, dt in points if ad}
     with _tmdb_lock:
-        cache[ck] = {"ts": now, "seasons": segs}
+        cache[ck] = {"ts": now, "seasons": segs, "eps": eps}
         _save_tmdb_cache(cache)
     return segs
 
 
-def _tmdb_normalize_sub_episode(cfg, info, season, episode, title="", sub_title="", tname=""):
+def _tmdb_merged_airdates(cfg, tmdb_id):
+    """单季长番的 {绝对集号: 播出日期}，供季集折算做播出日期校验。"""
+    tid = str(tmdb_id or "").strip()
+    if not tid:
+        return {}
+    lang = (cfg.get("tmdb") or {}).get("language") or "zh-CN"
+    _tmdb_merged_seasons(cfg, tid, lang)
+    cache = _load_tmdb_cache()
+    hit = cache.get(f"merged2:{tid}|{lang}")
+    if isinstance(hit, dict) and isinstance(hit.get("eps"), dict):
+        return hit["eps"]
+    return {}
+
+
+def _norm_air_ok(aidates, ep, pub_ts):
+    """折算出的绝对集号，其 TMDB 播出日期应与 RSS 发布时间接近，否则判为误折算。
+
+    例：凡人修仙传「第五季 第20集」按断档段会算成 96，但 96 播出在 2024 年，
+    RSS 是 2026 年发的，明显对不上 → 不折算。没有发布时间 / 没有播出日期时放行。
+    """
+    if not pub_ts or not aidates:
+        return True
+    try:
+        ad = str(aidates.get(str(int(ep))) or "").strip()[:10]
+        if not ad:
+            return True
+        air = datetime.strptime(ad, "%Y-%m-%d").date()
+        pub = datetime.fromtimestamp(float(pub_ts)).date()
+        return abs((pub - air).days) <= 35
+    except Exception:
+        return True
+
+
+def _tmdb_normalize_sub_episode(cfg, info, season, episode, title="", sub_title="", tname="", pub_ts=None):
     """把订阅条目校正为 TMDB 口径的 (season, episode)，返回 (season, episode, mapped)。
 
     顺序：
@@ -6607,6 +6643,7 @@ def _tmdb_normalize_sub_episode(cfg, info, season, episode, title="", sub_title=
 
     tid = str(info.get("id") or "").strip()
     segments = _tmdb_merged_seasons(cfg, tid) if tid else []
+    aidates = _tmdb_merged_airdates(cfg, tid) if tid else {}
     if segments and len(segments) >= sn:
         seg = segments[sn - 1]
         try:
@@ -6623,10 +6660,10 @@ def _tmdb_normalize_sub_episode(cfg, info, season, episode, title="", sub_title=
                 ey = _air_year(seg.get("last_air")) or sy
                 if sy and ey and not (min(sy, ey) <= y <= max(sy, ey)):
                     ok_year = False
-            if ok_year:
+            if ok_year and _norm_air_ok(aidates, abs_ep, pub_ts):
                 return 1, abs_ep, True
         # 标题给的本来就是绝对集号（如第 190 集），只是季号被写成了 N
-        if abs_ep > total and ep <= total:
+        if abs_ep > total and ep <= total and _norm_air_ok(aidates, ep, pub_ts):
             return 1, ep, True
     return season, episode, False
 
@@ -7436,7 +7473,7 @@ def _preview_source_payload(cfg, items, dedupe=None):
             try:
                 _ns, _ne, _mapped = _tmdb_normalize_sub_episode(
                     cfg, _hit_tmdb(hit), season, episode, it["title"],
-                    hit.get("title") or "", it["title"])
+                    hit.get("title") or "", it["title"], pub_ts=it.get("pub_ts"))
                 if _mapped:
                     season, episode = _ns, _ne
             except Exception:
