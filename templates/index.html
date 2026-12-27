@@ -5048,7 +5048,14 @@ function dlCardHtml(it, hideTags, opts){
     ? `<span class="dl-season-chip">第${season}季</span>` : '';
   const episode = Number(it.episode);
   const epChip = (!nameOverride && !it.manual_title && Number.isFinite(episode) && episode > 0)
-    ? `<span class="dl-ep-chip">第${episode}集</span>` : '';
+    ? `<span class="dl-ep-chip">第${episode}集</span>`
+    : '';
+  // 合集卡片显示实际集号区间（年番跨季折算后如「第53-104集」），
+  // 用来区分同一季下先后下载的两批合集（第1-52集 / 第53-104集）
+  const packRange = String(it.pack_range || '').trim();
+  const packChip = (!nameOverride && it.is_collection && packRange)
+    ? `<span class="dl-ep-chip dl-pack-chip" title="合集集号区间">${esc(packRange)}</span>`
+    : '';
   // 来源 RSS 源（每个任务单独显示：同组里不同集可能来自不同 RSS 源）
   const srcName = String((it && it.source) || '').trim();
   const srcChip = srcName
@@ -5069,7 +5076,7 @@ function dlCardHtml(it, hideTags, opts){
   return `<article class="dl-card tone-${tone}${done ? ' is-done' : ''}${opts.row ? ' is-row' : ''}">
     <div class="dl-card-head">
       <div class="dl-head-main">
-        <div class="dl-name-line">${seasonChip}<h4 class="dl-name" title="${esc(tip)}">${esc(pname)}</h4>${epChip}${kindBadge ? `<span class="dl-kind-badge">${kindBadge}</span>` : ''}${srcChip}</div>
+        <div class="dl-name-line">${seasonChip}<h4 class="dl-name" title="${esc(tip)}">${esc(pname)}</h4>${epChip}${packChip}${kindBadge ? `<span class="dl-kind-badge">${kindBadge}</span>` : ''}${srcChip}</div>
         ${showOrig ? `<div class="dl-origin" title="${esc(orig)}">原名：${esc(orig)}</div>` : ''}
       </div>
       <span class="dl-state-pill tone-${tone}"><span class="dl-state-dot"></span><span class="dl-state-label">${esc(dlStateLabel(it.state))}</span></span>
@@ -5204,7 +5211,7 @@ function dlRenderGroups(list, items, tab){
     Array.from(DL_CLOSED_EPS).sort(),
     groups.map(g=>[g.key, g.cat, DL_OPEN_GROUPS.has(tab + '|' + g.key) ? 1 : 0,
       g.items.map(it=>[dlKey(it), it.state, dlPct(it.progress), it.size, it.completed,
-        it.is_collection, it.manual_kind, it.manual_title, it.season, it.episode, it.name, it.tagList, it.group_tag, it.source, it.cat])])
+        it.is_collection, it.manual_kind, it.manual_title, it.season, it.episode, it.pack_range, it.name, it.tagList, it.group_tag, it.source, it.cat])])
   ]);
   if(sig === DL_LIST_SIG) return;
   DL_LIST_SIG = sig;

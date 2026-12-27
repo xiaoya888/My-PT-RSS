@@ -700,14 +700,31 @@ def task_meta_map():
                     "kind": (r["kind"] or "").strip(),
                     "season": r["season"] if isinstance(r["season"], int) else None,
                     "cat": (r["cat"] or "").strip() if "cat" in r.keys() else "",
+                    "ep_offset": 0,
+                    "src_season": None,
                     "from_meta": True,
                 }
+            # 合集队列里的跨季折算信息（年番2 → 第1季 53-104）：无论任务是否已有
+            # task_meta，都要补到结果里，下载页才能显示实际集号区间。
             for r in conn.execute(
-                "SELECT hash, title, item_title, season FROM batch_rename "
-                "WHERE hash IS NOT NULL AND hash != ''"
+                "SELECT hash, title, item_title, season, ep_offset, src_season "
+                "FROM batch_rename WHERE hash IS NOT NULL AND hash != ''"
             ):
                 h = str(r["hash"] or "").strip().lower()
-                if len(h) != 40 or h in out:
+                if len(h) != 40:
+                    continue
+                try:
+                    off = int(r["ep_offset"] or 0)
+                except Exception:
+                    off = 0
+                ss = r["src_season"] if r["src_season"] not in (None, "") else None
+                if h in out:
+                    try:
+                        if not int(out[h].get("ep_offset") or 0) and off:
+                            out[h]["ep_offset"] = off
+                            out[h]["src_season"] = ss
+                    except Exception:
+                        pass
                     continue
                 title = (r["title"] or "").strip()
                 row_season = r["season"] if isinstance(r["season"], int) and r["season"] > 0 else None
@@ -716,6 +733,8 @@ def task_meta_map():
                     "title": title,
                     "kind": "collection",
                     "season": row_season or detect_season(title, r["item_title"] or ""),
+                    "ep_offset": off,
+                    "src_season": ss,
                 }
             for r in conn.execute(
                 "SELECT guid, title, sub_title, season FROM downloaded "
@@ -8207,6 +8226,54 @@ def manual_collection_hashes():
     return out
 
 
+_PACK_RANGE_CACHE = {}
+
+
+def _torrent_pack_range(qb, h, season, ep_offset=0, src_season=None):
+    """下载中的合集任务：按 qB 里的文件列表算实际集号区间（含年番跨季偏移）。
+
+    结果按 hash 缓存：区间在任务生命周期内不会变，避免下载页每次轮询都
+    去拉一遍文件列表；文件列表还没解析出来（空）时只缓存很短时间。
+    """
+    try:
+        off = int(ep_offset or 0)
+    except Exception:
+        off = 0
+    try:
+        sn = int(season) if season not in (None, "") else 1
+    except Exception:
+        sn = 1
+    try:
+        ss = int(src_season) if src_season not in (None, "") else None
+    except Exception:
+        ss = None
+    key = (str(h or "").lower(), sn, off, ss)
+    now = time.time()
+    hit = _PACK_RANGE_CACHE.get(key)
+    if hit:
+        ttl = 600 if hit[2] else 15
+        if now - hit[1] < ttl:
+            return hit[0]
+    try:
+        fl = qb.files(h) or []
+    except Exception:
+        fl = []
+    if fl:
+        try:
+            act = [f for f in fl if int(f.get("priority", 1) or 0) != 0]
+            if act:
+                fl = act
+        except Exception:
+            pass
+    rng = _collection_episode_range(fl, sn, ep_offset=off, src_season=ss) if fl else ""
+    _PACK_RANGE_CACHE[key] = (rng, now, bool(fl))
+    if len(_PACK_RANGE_CACHE) > 200:
+        for k in list(_PACK_RANGE_CACHE.keys()):
+            if now - _PACK_RANGE_CACHE[k][1] > 3600:
+                _PACK_RANGE_CACHE.pop(k, None)
+    return rng
+
+
 @app.route("/api/torrents")
 def api_torrents():
     """下载页数据：qBittorrent 全部任务（下载中 / 已完成由前端按 state 划分）。"""
@@ -8278,9 +8345,22 @@ def api_torrents():
         if not isinstance(season, int) or season <= 0:
             season = None
         episode = None
+        pack_range = ""
+        pack_offset = 0
         if is_coll:
             if season is None:
                 season = detect_season(manual_title, t.get("name") or "")
+            try:
+                pack_offset = int(m.get("ep_offset") or 0)
+            except Exception:
+                pack_offset = 0
+            # 合集卡片显示实际集号区间（如「第53-104集」），年番跨季按偏移换算；
+            # 和完成后的任务显示名（第一季 合集（第53-104集））保持同一口径。
+            try:
+                pack_range = _torrent_pack_range(
+                    qb, h, season or 1, pack_offset, m.get("src_season"))
+            except Exception:
+                pack_range = ""
         elif manual_kind != "movie":
             # 订阅单集：从种子名解析季号 / 集号（手动任务 season 缺失时也用文件名兜底）
             s2, e2 = detect_episode(t.get("name") or "")
@@ -8317,6 +8397,8 @@ def api_torrents():
             "season": season,
             "episode": episode,
             "is_collection": is_coll,
+            "pack_range": pack_range,
+            "pack_offset": pack_offset,
         })
     return jsonify({"ok": True, "items": items, "now": time.time()})
 
