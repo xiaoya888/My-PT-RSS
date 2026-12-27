@@ -7764,6 +7764,8 @@ def _preview_source_payload(cfg, items, dedupe=None):
         if is_movie:
             try:
                 m_info = _hit_tmdb(hit) if (hit is not None and hit.get("is_movie")) else None
+                if m_info:
+                    m_info = _tmdb_full_info(cfg, m_info)
                 if not m_info:
                     m_info = _guess_tmdb(guess, kind="movie")
                 if not m_info:
@@ -7787,6 +7789,29 @@ def _preview_source_payload(cfg, items, dedupe=None):
                     cat = "动漫电影"
                 else:
                     cat = "电影"
+        else:
+            # 剧集 / 番剧类型：已订阅按订阅 TMDB 分类；未订阅优先读 TMDB 本地缓存
+            # （不联网，避免拖慢预览），缓存没有时按 RSS 分类 / 标题判断动漫。
+            try:
+                if hit is not None and not hit.get("is_movie"):
+                    _tinfo = _hit_tmdb(hit)
+                    if _tinfo:
+                        _tinfo = _tmdb_full_info(cfg, _tinfo)
+                        cat = tmdb_category(_tinfo, movie=False)
+            except Exception:
+                cat = ""
+            if not cat:
+                try:
+                    cat = _title_cat_cached(cfg, guess, movie=False)
+                except Exception:
+                    cat = ""
+            if not cat:
+                _rc = str(it.get("category") or "").strip()
+                _tt = str(it["title"] or "")
+                _low = (_rc + " " + _tt).lower()
+                if ("anime" in _low or "动漫" in _rc or "动画" in _rc
+                        or "动画" in _tt or "动漫" in _tt or "番剧" in _tt):
+                    cat = "动漫"
         pack = detect_season_pack(it["title"])
         is_pack = bool(pack)
         # 合集集号区间：年番跨季折算（大主宰年番2 → 第 1 季第 53-104 集），

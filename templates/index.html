@@ -4193,6 +4193,9 @@ function renderPvSuggestions(){
     if(g.is_movie){
       const gcat = String(g.cat || '电影').trim();
       kinds.push(`<span class="pv-suggest-kind" title="类型：${esc(gcat)}（按电影 / 剧场版处理，TMDB 查 movie）">${esc(gcat)}</span>`);
+    } else if(g.cat){
+      const gcat = String(g.cat).trim();
+      kinds.push(`<span class="pv-suggest-kind" title="类型：${esc(gcat)}">${esc(gcat)}</span>`);
     }
     if(g.is_pack){
       let pk = g.season ? ('第 ' + esc(String(g.season)) + ' 季 合集') : '合集';
@@ -4239,6 +4242,8 @@ function pvCardHtml(it, idx){
   if(it.is_movie){
     const mcat = String(it.cat || '电影').trim();
     chips.push(`<span class="pv-chip is-movie" title="类型：${esc(mcat)}（剧场版 / 电影：TMDB 按 movie 查询，保存时套用剧场版路径模板）">${esc(mcat)}</span>`);
+  } else if(it.cat){
+    chips.push(`<span class="pv-chip" title="类型：${esc(String(it.cat))}">${esc(String(it.cat))}</span>`);
   }
   const epTxt = pvSortText(it);
   if(it.is_pack){
