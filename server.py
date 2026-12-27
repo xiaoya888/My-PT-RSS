@@ -399,7 +399,9 @@ def db_conn():
             tries INTEGER DEFAULT 0,
             done INTEGER DEFAULT 0,
             note TEXT,
-            season INTEGER
+            season INTEGER,
+            ep_offset INTEGER DEFAULT 0,
+            src_season INTEGER
         )"""
     )
     # 老库补列：batch_rename.season（重命名完收尾时决定 Season XX 目录名）
@@ -407,6 +409,18 @@ def db_conn():
     if "season" not in bcols:
         try:
             conn.execute("ALTER TABLE batch_rename ADD COLUMN season INTEGER")
+        except Exception:
+            pass
+    # 老库补列：合集跨季折算（如年番2 的 S02E01-E52 → 第1季 53-104 集）
+    # ep_offset=集号偏移，src_season=种子内原始季号（只在文件季号等于它时折算）
+    if "ep_offset" not in bcols:
+        try:
+            conn.execute("ALTER TABLE batch_rename ADD COLUMN ep_offset INTEGER DEFAULT 0")
+        except Exception:
+            pass
+    if "src_season" not in bcols:
+        try:
+            conn.execute("ALTER TABLE batch_rename ADD COLUMN src_season INTEGER")
         except Exception:
             pass
     # 手动添加任务的展示元数据：hash -> 标签 / 干净标题 / 类型 / 季号。
@@ -841,18 +855,31 @@ def drop_rename(hash_):
 # ---------------------------------------------------------------- 合集批量重命名
 
 def queue_batch_rename(hash_, item_title, sub_title, title, tmdb_id="",
-                        air_date="", save_path="", season=None):
-    """手动添加合集时记下批量重命名任务（等 qB 下载完成后执行）。"""
+                        air_date="", save_path="", season=None,
+                        ep_offset=0, src_season=None):
+    """手动添加合集时记下批量重命名任务（等 qB 下载完成后执行）。
+
+    ep_offset / src_season：种子内季号等于 src_season 的文件，重命名时
+    折算成 season 并给集号加上 ep_offset（年番2 的 S02E01-E52 → S01E53-E104）。
+    """
     se = season if isinstance(season, int) and season > 0 else None
+    try:
+        off = int(ep_offset or 0)
+    except Exception:
+        off = 0
+    try:
+        ss = int(src_season) if src_season not in (None, "") else None
+    except Exception:
+        ss = None
     conn = db_conn()
     try:
         conn.execute(
             """INSERT INTO batch_rename
                (hash, sub_title, item_title, title, tmdb_id, air_date,
-                save_path, ts, tries, done, note, season)
-               VALUES (?,?,?,?,?,?,?,?,0,0,'',?)""",
+                save_path, ts, tries, done, note, season, ep_offset, src_season)
+               VALUES (?,?,?,?,?,?,?,?,0,0,'',?,?,?)""",
             (hash_ or None, sub_title, item_title, title, tmdb_id or "",
-             air_date or "", save_path or "", int(time.time()), se),
+             air_date or "", save_path or "", int(time.time()), se, off, ss),
         )
         conn.commit()
         return True
@@ -1076,8 +1103,20 @@ def _manual_initial_qb_label(kind, title, tname, season, meta):
     return ""
 
 
-def _collection_episode_range(files, default_season=None):
-    """从合集文件列表统计集数范围（如「第66-87集」），用于 qB 任务显示名。"""
+def _collection_episode_range(files, default_season=None, ep_offset=0, src_season=None):
+    """从合集文件列表统计集数范围（如「第66-87集」），用于 qB 任务显示名。
+
+    ep_offset / src_season：年番跨季折算（S02E01-E52 → 第1季第53-104集）时
+    把原始集号加上偏移再统计范围。
+    """
+    try:
+        off = int(ep_offset or 0)
+    except Exception:
+        off = 0
+    try:
+        ss = int(src_season) if src_season not in (None, "") else None
+    except Exception:
+        ss = None
     eps = []
     for f in files or []:
         name = (f.get("name") or "").replace("\\", "/").strip()
@@ -1087,7 +1126,13 @@ def _collection_episode_range(files, default_season=None):
             continue
         parsed = parse_collection_episode(name, default_season=default_season)
         if parsed:
-            eps.append(parsed[1])
+            ep_no = parsed[1]
+            if off > 0 and (ss is None or int(parsed[0] or 0) == ss):
+                try:
+                    ep_no = ep_no + off
+                except Exception:
+                    pass
+            eps.append(ep_no)
     if not eps:
         return ""
     lo, hi = min(eps), max(eps)
@@ -1142,7 +1187,11 @@ def _organize_collection_torrent(qb, row, t, h, cfg, title, tname, season, tmdb_
     # 只按实际勾选下载的文件统计范围（未选中的文件 priority=0 不计入）
     label = _collection_qb_label(
         title, season_i,
-        _collection_episode_range(range_files if range_files is not None else fl, season_i),
+        _collection_episode_range(
+            range_files if range_files is not None else fl, season_i,
+            ep_offset=row.get("ep_offset") or 0,
+            src_season=row.get("src_season"),
+        ),
     )
     cur_name = (t.get("name") or "").strip()
     if label and cur_name != label:
@@ -1358,6 +1407,20 @@ def process_batch_renames(cfg=None, qb=None):
                     skipped += 1
                     continue
                 season, episode = parsed
+                # 年番跨季折算：S02E01-E52 → S01E53-E104
+                try:
+                    off = int(row.get("ep_offset") or 0)
+                except Exception:
+                    off = 0
+                src_s = row.get("src_season")
+                if off > 0 and (src_s in (None, "") or int(season or 0) == int(src_s)):
+                    tgt_s = row.get("season")
+                    if isinstance(tgt_s, int) and tgt_s > 0:
+                        season = tgt_s
+                    try:
+                        episode = episode + off
+                    except Exception:
+                        pass
                 try:
                     new_base = render_rename_name(
                         cfg, sub_like, {"title": base}, season, episode,
@@ -6314,6 +6377,71 @@ def _find_qb_task(tasks, ih="", name=""):
     return None
 
 
+_ANNUAL_BATCH_SIZE = 52
+
+
+def _collection_abs_season_map(info, season, title="", tname="", ep_end=None):
+    """合集季/集号折算：TMDB 只有 1 季的长番（国产年番常把多季并进第 1 季），
+    种子里的 S02E01-E52（年番2）应归到第 1 季第 53-104 集。
+
+    条件：seed 季号 >= 2；TMDB 仅 1 个正季（第 1 季）；总集数容得下折算后的集号。
+    返回 (目标季, 集号偏移)；不适用返回 (season, 0)。
+    """
+    try:
+        sn = int(season or 0)
+    except Exception:
+        return season, 0
+    if sn < 2 or not isinstance(info, dict):
+        return season, 0
+    seasons = info.get("seasons")
+    if not isinstance(seasons, list) or not seasons:
+        return season, 0
+    real = []
+    for x in seasons:
+        if not isinstance(x, dict):
+            continue
+        try:
+            n = int(x.get("season_number") or 0)
+        except Exception:
+            continue
+        if n > 0:
+            real.append((n, int(x.get("episode_count") or 0)))
+    if len(real) != 1 or real[0][0] != 1:
+        return season, 0
+    total = real[0][1] or int(info.get("number_of_episodes") or 0)
+    if total <= _ANNUAL_BATCH_SIZE:
+        return season, 0
+    hay = f"{title or ''} {tname or ''}"
+    if not re.search(r"年番", hay) and total < _ANNUAL_BATCH_SIZE * sn:
+        return season, 0
+    offset = (sn - 1) * _ANNUAL_BATCH_SIZE
+    try:
+        ee = int(ep_end) if ep_end not in (None, "") else 1
+    except Exception:
+        ee = 1
+    if offset + max(ee, 1) > total:
+        return season, 0
+    return 1, offset
+
+
+def _shift_collection_files(files, src_season, tgt_season, ep_offset):
+    """解析结果里的文件集号跟着折算（仅供确认页显示/选集用）。"""
+    out = []
+    for f in files or []:
+        if not isinstance(f, dict):
+            continue
+        ff = dict(f)
+        try:
+            if ff.get("season") is not None and src_season is not None and int(ff["season"]) == int(src_season):
+                ff["season"] = tgt_season
+            if ff.get("episode") is not None and ep_offset:
+                ff["episode"] = int(ff["episode"]) + int(ep_offset)
+        except Exception:
+            pass
+        out.append(ff)
+    return out
+
+
 def _manual_tmdb_configured(cfg):
     t = cfg.get("tmdb") or {}
     return bool(t.get("enabled", True)) and bool((t.get("api_key") or "").strip())
@@ -6438,6 +6566,29 @@ def api_manual_parse():
         tmdb_info = _manual_tmdb_lookup(cfg, cands[:3], tk) if tmdb_on else None
         title = (tmdb_info or {}).get("name") or guess_title
         season = detect_season(title, tname) if kind == "collection" else None
+        # 年番跨季折算：S02E01-E52 → 第 1 季第 53-104 集（TMDB 只有一季时）
+        ep_start = meta.get("episode_start")
+        ep_end = meta.get("episode_end")
+        files_payload = meta.get("files") or []
+        if kind == "collection" and season and season >= 2:
+            src_season = season
+            try:
+                full_info = _tmdb_full_info(cfg, tmdb_info or {}) if tmdb_on else {}
+            except Exception:
+                full_info = {}
+            mapped_s, ep_off = _collection_abs_season_map(
+                full_info, season, title, tname, ep_end)
+            if ep_off > 0:
+                season = mapped_s
+                try:
+                    if ep_start not in (None, ""):
+                        ep_start = int(ep_start) + ep_off
+                    if ep_end not in (None, ""):
+                        ep_end = int(ep_end) + ep_off
+                except Exception:
+                    pass
+                files_payload = _shift_collection_files(
+                    files_payload, src_season, mapped_s, ep_off)
         if kind == "collection":
             # 默认分组标签：去掉标题里的季号，优先沿用同系列已有任务的标签
             dt = strip_season_title(title) or title
@@ -6458,10 +6609,10 @@ def api_manual_parse():
             "size": meta.get("size") or 0,
             "file_count": meta.get("file_count") or 0,
             "video_count": meta.get("video_count") or 0,
-            "episode_start": meta.get("episode_start"),
-            "episode_end": meta.get("episode_end"),
+            "episode_start": ep_start,
+            "episode_end": ep_end,
             "episode_count": meta.get("episode_count") or 0,
-            "files": meta.get("files") or [],
+            "files": files_payload,
             "ext": meta.get("ext") or ".mkv",
             "kind": kind,
             "title": title,
@@ -6688,6 +6839,7 @@ def api_manual_add():
         # 分类标签（动漫 / 动漫电影 / 电影 / 电视剧 / 综艺…）：按 TMDB 详情算好存进 task_meta，
         # 下载页分组标题直接用，不用每次请求再查。
         task_cat = ""
+        full_info = tmdb_info or {}
         try:
             full_info = _tmdb_full_info(cfg, tmdb_info or {})
             task_cat = tmdb_category(full_info, movie=(kind == "movie"))
@@ -6696,6 +6848,26 @@ def api_manual_add():
 
         # 季号：多季合集可用同一标签分组，季号从用户填的名称 / 种子名里识别后入库
         season = detect_season(title, tname) if kind == "collection" else None
+        # 年番跨季折算：S02E01-E52 → 第 1 季第 53-104 集（TMDB 只有一季时）
+        src_season = season
+        ep_offset = 0
+        if kind == "collection" and season and season >= 2:
+            try:
+                mapped_s, ep_offset = _collection_abs_season_map(
+                    full_info, season, title, tname, (label_meta or {}).get("episode_end"))
+            except Exception:
+                mapped_s, ep_offset = season, 0
+            if ep_offset > 0:
+                season = mapped_s
+                if label_meta is meta:
+                    label_meta = dict(meta)
+                try:
+                    if label_meta.get("episode_start") is not None:
+                        label_meta["episode_start"] = int(label_meta["episode_start"]) + ep_offset
+                    if label_meta.get("episode_end") is not None:
+                        label_meta["episode_end"] = int(label_meta["episode_end"]) + ep_offset
+                except Exception:
+                    pass
         # 干净片名：剥掉名称里的季号（「镇魂街 第二季」→「镇魂街」），
         # 用于无 TMDB 时的目录名 / 默认分组标签，避免多季被拆成两组
         clean_title = (strip_season_title(title) if kind == "collection" else title) or title
@@ -6825,6 +6997,7 @@ def api_manual_add():
                         str((tmdb_info or {}).get("id") or ""),
                         (tmdb_info or {}).get("first_air_date") or "",
                         target_path, season,
+                        ep_offset=ep_offset, src_season=src_season,
                     )
                     batch_rename = True
                 except Exception:
