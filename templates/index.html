@@ -4192,8 +4192,13 @@ function renderPvSuggestions(){
     const kinds = [];
     if(g.is_movie) kinds.push('<span class="pv-suggest-kind" title="按电影 / 剧场版处理：TMDB 查 movie">电影</span>');
     if(g.is_pack){
-      const pk = g.season ? ('第 ' + esc(String(g.season)) + ' 季 合集') : '合集';
-      kinds.push(`<span class="pv-suggest-kind is-pack" title="整季合集（Season Pack）：下载整个种子后自动逐集改名并整理到 Season 目录">${pk}</span>`);
+      let pk = g.season ? ('第 ' + esc(String(g.season)) + ' 季 合集') : '合集';
+      const hasRange = g.pack_start != null && g.pack_end != null;
+      if(hasRange) pk += ' · 第 ' + esc(String(g.pack_start)) + '-' + esc(String(g.pack_end)) + ' 集';
+      const tip = hasRange
+        ? '整季合集（Season Pack）：对应 TMDB 第 ' + esc(String(g.season || 1)) + ' 季第 ' + esc(String(g.pack_start)) + '-' + esc(String(g.pack_end)) + ' 集（年番跨季折算），下载整个种子后自动逐集改名并整理到 Season 目录'
+        : '整季合集（Season Pack）：下载整个种子后自动逐集改名并整理到 Season 目录';
+      kinds.push(`<span class="pv-suggest-kind is-pack" title="${tip}">${pk}</span>`);
     }
     const kind = kinds.join('');
     return `<span class="pv-suggest-chip">
@@ -4230,6 +4235,9 @@ function pvCardHtml(it, idx){
   const epTxt = pvSortText(it);
   if(it.is_pack){
     chips.push(`<span class="pv-chip is-ep" title="整季合集（Season Pack）：下载整个种子后自动逐集改名并整理到 Season 目录">合集</span>`);
+    if(it.pack_start != null && it.pack_end != null){
+      chips.push(`<span class="pv-chip is-ep" title="年番跨季折算后对应的 TMDB 集号区间">第 ${esc(String(it.pack_start))}-${esc(String(it.pack_end))} 集</span>`);
+    }
   }
   if(epTxt) chips.push(`<span class="pv-chip is-ep">${esc(epTxt)}</span>`);
   if(it.seeders) chips.push(`<span class="pv-chip"><span class="pv-chip-k">做种</span>${esc(String(it.seeders))}</span>`);
@@ -4254,7 +4262,7 @@ function pvCardHtml(it, idx){
     ? (it.pass ? '通过，可自动下载' : (it.why || '未通过'))
     : (it.pass ? '当前过滤条件下可通过' : (it.why || '当前过滤条件下也会被跳过'));
   const parsed = it.suggest
-    ? `${it.suggest}${it.is_movie ? ' · 电影（TMDB movie）' : (it.season ? ' · 第 ' + it.season + ' 季' : '')}${it.is_pack ? ' · 整季合集 · 下载后逐集改名' : (!it.is_movie && it.episode != null ? ' · 第 ' + it.episode + ' 集' : '')}`
+    ? `${it.suggest}${it.is_movie ? ' · 电影（TMDB movie）' : (it.season ? ' · 第 ' + it.season + ' 季' : '')}${it.is_pack ? (' · 整季合集' + (it.pack_start != null && it.pack_end != null ? '（第 ' + it.pack_start + '-' + it.pack_end + ' 集）' : '') + ' · 下载后逐集改名') : (!it.is_movie && it.episode != null ? ' · 第 ' + it.episode + ' 集' : '')}`
     : '—';
 
   return `<article class="pv-card tone-${tone}${expanded ? ' expanded' : ''}" data-pv-idx="${idx}">
@@ -4481,7 +4489,8 @@ function prefillSubModalFromItem(it){
   const packTip = document.getElementById('m_pack_tip');
   if(packTip){
     if(it.is_pack){
-      packTip.innerHTML = '<b>整季合集</b>';
+      const rng = (it.pack_start != null && it.pack_end != null) ? `（第 ${it.pack_start}-${it.pack_end} 集）` : '';
+      packTip.innerHTML = `<b>整季合集</b>${rng}`;
       packTip.style.display = '';
       if(mask) mask.dataset.packTotal = it.pack_total ? String(it.pack_total) : '';
     } else {

@@ -344,6 +344,9 @@ def db_conn():
         ("series", "TEXT"),
         ("season", "INTEGER"),
         ("episode", "INTEGER"),
+        # 合集跨季折算的集号偏移（年番2 的 53-104 合集=52）：用于同一番剧
+        # 同一季号下区分不同区段，避免「已下年番1」把年番2 当成已下载。
+        ("ep_offset", "INTEGER DEFAULT 0"),
     ):
         if col not in cols:
             conn.execute(f"ALTER TABLE downloaded ADD COLUMN {col} {ddl}")
@@ -1532,15 +1535,19 @@ def load_dedupe_index():
 
 
 def mark_downloaded(guid, title, sub_title, size, status,
-                    series=None, season=None, episode=None):
+                    series=None, season=None, episode=None, ep_offset=0):
     conn = db_conn()
     try:
+        try:
+            off = int(ep_offset or 0)
+        except Exception:
+            off = 0
         conn.execute(
             "INSERT OR REPLACE INTO downloaded "
-            "(guid,title,sub_title,size,ts,status,series,season,episode) "
-            "VALUES (?,?,?,?,?,?,?,?,?)",
+            "(guid,title,sub_title,size,ts,status,series,season,episode,ep_offset) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?)",
             (guid, title, sub_title, size, int(time.time()), status,
-             series, season, episode),
+             series, season, episode, off),
         )
         conn.commit()
     finally:
@@ -1630,16 +1637,24 @@ def episode_downloaded(series, season, episode):
         conn.close()
 
 
-def pack_downloaded(series, season):
-    """整季合集是否已经成功推送过（同一番剧同一季只下一次季包）。"""
+def pack_downloaded(series, season, ep_offset=0):
+    """整季合集是否已经成功推送过（同一番剧同一季同一区段只下一次季包）。
+
+    ep_offset 区分年番区段：年番1（1-52）=0、年番2（53-104）=52；
+    同属 TMDB 第 1 季但不同区段互不拦截。
+    """
     if not series or not season:
         return False
+    try:
+        off = int(ep_offset or 0)
+    except Exception:
+        off = 0
     conn = db_conn()
     try:
         row = conn.execute(
             "SELECT 1 FROM downloaded WHERE series=? AND season=? AND episode IS NULL "
-            "AND status='ok' LIMIT 1",
-            (series, int(season)),
+            "AND status='ok' AND COALESCE(ep_offset,0)=? LIMIT 1",
+            (series, int(season), off),
         ).fetchone()
         return row is not None
     finally:
@@ -4789,6 +4804,25 @@ def run_once(force=False):
         # 走「下载整包 → 逐集重命名 → 整理成 Season XX + 任务名带合集」的合集流程。
         pack = detect_season_pack(item["title"]) if episode is None else None
         is_pack = bool(pack)
+        src_season = season
+        ep_offset = 0
+        if is_pack:
+            # 年番跨季折算：TMDB 只有 1 季、种子写第 2 季（年番2 全 52 集）时
+            # 归到第 1 季并把集号后移 52（53-104），和手动添加保持同一口径。
+            try:
+                p_sn = season if season not in (None, "") else (pack or {}).get("season")
+                if p_sn is not None and int(p_sn) >= 2:
+                    _ns, _off = _collection_abs_season_map(
+                        cur_tmdb, p_sn,
+                        (cur_tmdb or {}).get("name") or sub_title,
+                        item["title"], (pack or {}).get("total"))
+                    if _off:
+                        src_season = int(p_sn)
+                        ep_offset = int(_off)
+                        season = _ns
+                        tpl_season = _ns
+            except Exception as e:
+                log(f"合集季集折算失败（{item['title'][:40]}）: {e}", "WARN", "订阅")
         pk_season = 0
         pk_key = None
         if is_pack:
@@ -4796,7 +4830,7 @@ def run_once(force=False):
                 pk_season = int(tpl_season if tpl_season not in (None, "") else (pack or {}).get("season") or 0)
             except Exception:
                 pk_season = 0
-            pk_key = (sub_title, pk_season)
+            pk_key = (sub_title, pk_season, ep_offset)
 
         # ---- 第 1 层：guid ----
         if not force and item["guid"] in dedupe["guids"]:
@@ -4817,8 +4851,9 @@ def run_once(force=False):
                 dup_detail["季集"] += 1
                 continue
 
-        # ---- 第 2.5 层：整季合集（同番剧同季下过季包就不再下）----
-        if is_pack and (pk_key in done_packs or (key and pack_downloaded(key, pk_season or (pack or {}).get("season")))):
+        # ---- 第 2.5 层：整季合集（同番剧同季同区段下过季包就不再下）----
+        if is_pack and (pk_key in done_packs or (key and pack_downloaded(
+                key, pk_season or (pack or {}).get("season"), ep_offset))):
             dup += 1
             dup_detail["合集"] += 1
             continue
@@ -4927,7 +4962,8 @@ def run_once(force=False):
                 except Exception:
                     pass
             mark_downloaded(item["guid"], item["title"], sub_title, item["size"], "ok",
-                            series=key, season=tpl_season, episode=episode)
+                            series=key, season=tpl_season, episode=episode,
+                            ep_offset=ep_offset if is_pack else 0)
             # 本轮内后续种子也要能立刻看到这条记录（同轮多条目时防止重复）
             dedupe["guids"].add(item["guid"])
             if episode is not None and key:
@@ -4964,6 +5000,7 @@ def run_once(force=False):
                             str((cur_tmdb or {}).get("id") or hit.get("tmdb_id") or ""),
                             (cur_tmdb or {}).get("first_air_date") or "",
                             target_path, tpl_season or (pack or {}).get("season"),
+                            ep_offset=ep_offset, src_season=src_season,
                         )
                         if not added_hashes:
                             log("  合集重命名已排队，等下载完成后逐集改名", "DEBUG", "重命名")
@@ -4988,7 +5025,8 @@ def run_once(force=False):
                 mark_movie_completed(sub_title)
         else:
             mark_downloaded(item["guid"], item["title"], sub_title, item["size"], "fail",
-                            series=key, season=tpl_season, episode=episode)
+                            series=key, season=tpl_season, episode=episode,
+                            ep_offset=ep_offset if is_pack else 0)
             failed += 1
             dl_label = _download_log_label(
                 sub_title, tpl_season, episode, is_pack, (pack or {}).get("total"))
@@ -7451,14 +7489,14 @@ def load_preview_dedupe():
             pass
         batch = {}
         try:
-            for r in conn.execute("SELECT hash,title,season FROM batch_rename"):
+            for r in conn.execute("SELECT hash,title,season,ep_offset FROM batch_rename"):
                 h = str(r["hash"] or "").strip().lower()
                 if h and h not in batch:
                     batch[h] = dict(r)
         except Exception:
             pass
         rows = conn.execute(
-            "SELECT guid,title,sub_title,series,season,episode "
+            "SELECT guid,title,sub_title,series,season,episode,ep_offset "
             "FROM downloaded WHERE status='ok'"
         ).fetchall()
     except Exception:
@@ -7473,6 +7511,10 @@ def load_preview_dedupe():
         series = str(r["series"] or "").strip()
         season = r["season"]
         episode = r["episode"]
+        try:
+            off_dl = int(r["ep_offset"] or 0)
+        except Exception:
+            off_dl = 0
         ep_num = _preview_ep_num(episode) if episode is not None else None
         try:
             sn = int(season) if season not in (None, "") else None
@@ -7482,7 +7524,8 @@ def load_preview_dedupe():
             if ep_num is not None:
                 idx["pairs"].add((series, ep_num))
             elif sn is not None:
-                idx["packs"].add((series, sn))
+                # (番剧, 季, 集号偏移)：同一 TMDB 季下的年番区段（1-52 / 53-104）分开记
+                idx["packs"].add((series, sn, off_dl))
             else:
                 # 电影 / 单部影片：用完整片名比对（sub_title 通常是干净片名）
                 idx["movies"].update(_preview_title_keys(r["sub_title"], series))
@@ -7506,17 +7549,21 @@ def load_preview_dedupe():
                 ksn = None
             if ksn is None:
                 ksn = detect_season(title, suffix)
+            try:
+                koff = int(b.get("ep_offset") or 0)
+            except Exception:
+                koff = 0
             keys = _preview_title_keys(title, suffix)
             if kind == "movie":
                 idx["manual_movies"].update(keys)
             else:
                 for k in keys:
-                    idx["manual_packs"].setdefault(k, set()).add(ksn)
+                    idx["manual_packs"].setdefault(k, set()).add((ksn, koff))
     return idx
 
 
 def _preview_is_done(it, guess, hit, parsed_series, skey, season, episode,
-                     is_pack, is_movie, pack, dedupe):
+                     is_pack, is_movie, pack, dedupe, pack_offset=0):
     if not dedupe:
         return bool(is_downloaded(it["guid"]))
     if it["guid"] in dedupe["guids"]:
@@ -7526,10 +7573,14 @@ def _preview_is_done(it, guess, hit, parsed_series, skey, season, episode,
         sn = int(season) if season not in (None, "") else None
     except Exception:
         sn = None
+    try:
+        off = int(pack_offset or 0)
+    except Exception:
+        off = 0
     if skey:
         if ep_num is not None and (skey, ep_num) in dedupe["pairs"]:
             return True
-        if is_pack and sn is not None and (skey, sn) in dedupe["packs"]:
+        if is_pack and sn is not None and (skey, sn, off) in dedupe["packs"]:
             return True
     full_keys = _preview_title_keys(
         guess, parsed_series, (hit or {}).get("title") or "")
@@ -7546,11 +7597,23 @@ def _preview_is_done(it, guess, hit, parsed_series, skey, season, episode,
         except Exception:
             pk_sn = None
         for k in full_keys:
-            seasons = dedupe["manual_packs"].get(k)
-            if not seasons:
+            segs = dedupe["manual_packs"].get(k)
+            if not segs:
                 continue
-            if pk_sn is None or None in seasons or pk_sn in seasons:
-                return True
+            for seg in segs:
+                try:
+                    if isinstance(seg, (tuple, list)):
+                        s0 = seg[0]
+                        o0 = int(seg[1] or 0) if len(seg) > 1 else 0
+                    else:
+                        s0, o0 = seg, 0
+                except Exception:
+                    continue
+                # 年番区段必须一致：已下年番1（offset 0）不能把年番2（offset 52）当成已下载
+                if o0 != off:
+                    continue
+                if pk_sn is None or s0 in (None, "") or int(s0) == int(pk_sn):
+                    return True
     return False
 
 
@@ -7573,6 +7636,26 @@ def _preview_source_payload(cfg, items, dedupe=None):
         except Exception:
             info = None
         tmdb_infos[st] = info
+        return info
+
+    def _guess_tmdb(name):
+        """未订阅条目（预览建议）按推荐名查 TMDB 详情（走缓存，用于年番合集折算）。"""
+        if not name:
+            return None
+        gk = "g:" + name
+        if gk in tmdb_infos:
+            return tmdb_infos[gk]
+        info = None
+        try:
+            hit0 = tmdb_lookup(cfg, name, kind="tv")
+            if isinstance(hit0, dict):
+                tid = str(hit0.get("id") or "").strip()
+                info = tmdb_detail(cfg, tid, "tv") if tid else hit0
+                if not isinstance(info, dict):
+                    info = hit0
+        except Exception:
+            info = None
+        tmdb_infos[gk] = info
         return info
 
     for it in items:
@@ -7608,13 +7691,40 @@ def _preview_source_payload(cfg, items, dedupe=None):
         is_movie = guess_is_movie(it["title"], it.get("category") or "")
         pack = detect_season_pack(it["title"])
         is_pack = bool(pack)
+        # 年番合集跨季折算：TMDB 只有第 1 季、标题写第 2 季（全 52 集）时，
+        # 归到第 1 季并把集号区间后移（大主宰年番2 → 第 1 季第 53-104 集）。
+        pack_offset = 0
+        pack_start = None
+        pack_end = None
+        if is_pack:
+            try:
+                p_sn = season if season not in (None, "") else (pack or {}).get("season")
+                if p_sn is not None and int(p_sn) >= 2:
+                    p_info = _hit_tmdb(hit) if hit is not None else None
+                    if not p_info:
+                        p_info = _guess_tmdb(guess)
+                    p_end = (pack or {}).get("total")
+                    _ps, _poff = _collection_abs_season_map(
+                        p_info, p_sn, (p_info or {}).get("name") or guess or "",
+                        it["title"], p_end)
+                    if _poff:
+                        season = _ps
+                        pack_offset = int(_poff)
+                        pack_start = pack_offset + 1
+                        if p_end:
+                            try:
+                                pack_end = pack_offset + int(p_end)
+                            except Exception:
+                                pack_end = None
+            except Exception:
+                pass
         try:
             skey, _, _ = series_key(it["title"], hit)
         except Exception:
             skey = ""
         done = _preview_is_done(
             it, guess, hit, parsed_series, skey, season, episode,
-            is_pack, is_movie, pack, dedupe)
+            is_pack, is_movie, pack, dedupe, pack_offset=pack_offset)
         out.append({
             "title": it["title"],
             "size": it["size_h"],
@@ -7637,6 +7747,9 @@ def _preview_source_payload(cfg, items, dedupe=None):
             "episode": episode,
             "is_pack": is_pack,
             "pack_total": (pack or {}).get("total"),
+            "pack_offset": pack_offset,
+            "pack_start": pack_start,
+            "pack_end": pack_end,
             "link": it["dl_url"][:80] + "..." if it["dl_url"] else "",
         })
         if hit is None:
@@ -7653,6 +7766,8 @@ def _preview_source_payload(cfg, items, dedupe=None):
                     "is_movie": is_movie,
                     "is_pack": bool(pack),
                     "pack_total": (pack or {}).get("total"),
+                    "pack_start": pack_start,
+                    "pack_end": pack_end,
                 }
             g["count"] += 1
             if done:
