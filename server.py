@@ -1277,21 +1277,39 @@ def _organize_collection_torrent(qb, row, t, h, cfg, title, tname, season, tmdb_
         season_exists = False
     if (season_exists and sel_names
             and not all(n.startswith(season_dir + "/") for n in sel_names)):
+        # 同样遵守「先移动落位，再动文件」：先 setLocation 移入番剧目录并等 qB moving 结束，
+        # 再用 renameFile 把文件合并进 Season 目录。原先先合并再移目录，仍是
+        # 「renameFile 后紧接 setLocation」的相邻组合，移动仍可能把合并后的名字覆盖回原名。
+        cur_save = (ti.get("save_path") or "").rstrip("/")
+        if show_root and cur_save != show_root:
+            ok, msg = qb.set_location(h, show_root)
+            if ok:
+                msgs.append(f"移入 {os.path.basename(show_root)}")
+                _wait_torrent_moved(qb, h, timeout=30)
+                time.sleep(0.3)
+            else:
+                log(f"合集移入番剧目录失败 [{title}] → {show_root}：{msg}",
+                    "WARN", "重命名")
+        try:
+            cur_files = qb.files(h) or cur_files
+        except Exception:
+            pass
+        sel_names = []
+        for f in cur_files:
+            try:
+                if "priority" in f and int(f.get("priority") or 0) <= 0:
+                    continue
+            except Exception:
+                pass
+            n = (f.get("name") or "").replace("\\", "/").strip()
+            if n:
+                sel_names.append(n)
         moved, skipped_m, merge_err = _merge_files_into_season(
             qb, h, show_root, sel_names, season_dir)
         if moved:
             note = f"合并进 {season_dir}（移入 {moved} 个文件" + (
                 f"，{skipped_m} 个重名跳过" if skipped_m else "") + "）"
             msgs.append(note)
-            ti = qb.torrent(h) or ti
-            cur_save = (ti.get("save_path") or "").rstrip("/")
-            if show_root and cur_save != show_root:
-                ok, msg = qb.set_location(h, show_root)
-                if ok:
-                    msgs.append(f"移入 {os.path.basename(show_root)}")
-                else:
-                    log(f"合集移入番剧目录失败 [{title}] → {show_root}：{msg}",
-                        "WARN", "重命名")
             return "，".join(msgs)
         log(f"合集 [{title}] 并入 {season_dir} 失败"
             + (f"：{merge_err}" if merge_err else "（文件都重名或无法移动）")
@@ -1309,21 +1327,25 @@ def _organize_collection_torrent(qb, row, t, h, cfg, title, tname, season, tmdb_
                 "WARN", "重命名")
     except Exception:
         pass
-    if root_name and target_root and root_name != target_root:
-        ok, msg = qb.rename_folder(h, root_name, target_root)
-        if ok:
-            msgs.append(f"目录→{target_root}")
-        else:
-            log(f"合集目录改名失败 [{title}] {root_name} → {target_root}：{msg}",
-                "WARN", "重命名")
+    # 先移入番剧目录并等落位，再改任务内容根目录名（避免移动覆盖改名结果）
     ti = qb.torrent(h) or ti
     cur_save = (ti.get("save_path") or "").rstrip("/")
     if show_root and cur_save != show_root:
         ok, msg = qb.set_location(h, show_root)
         if ok:
             msgs.append(f"移入 {os.path.basename(show_root)}")
+            _wait_torrent_moved(qb, h, timeout=30)
+            time.sleep(0.3)
         else:
             log(f"合集移入番剧目录失败 [{title}] → {show_root}：{msg}", "WARN", "重命名")
+    if root_name and target_root and root_name != target_root:
+        ok, msg = qb.rename_folder(h, root_name, target_root)
+        if ok:
+            msgs.append(f"目录→{target_root}")
+            _wait_torrent_moved(qb, h, timeout=15)
+        else:
+            log(f"合集目录改名失败 [{title}] {root_name} → {target_root}：{msg}",
+                "WARN", "重命名")
     return "，".join(msgs)
 
 
@@ -1541,7 +1563,7 @@ def process_batch_renames(cfg=None, qb=None):
             renamed_keys = set()
             skipped = failed = 0
             last_err = ""
-            for _attempt in range(3):
+            for _attempt in range(4):
                 if _attempt:
                     time.sleep(1.0)
                 fl = _selected_torrent_files(qb, h, fl)
@@ -1550,6 +1572,13 @@ def process_batch_renames(cfg=None, qb=None):
                 skipped, failed, last_err = s, f, e
                 if r == 0:
                     break
+            # 最后一轮改完后再读回确认一次：若名字仍被 qB 异步动作还原，还能再补一轮
+            if renamed_keys:
+                time.sleep(0.8)
+                fl = _selected_torrent_files(qb, h, fl)
+                r, s, f, e, keys = _batch_rename_files(cfg, qb, row, fl, h)
+                renamed_keys |= keys
+                skipped, failed, last_err = s, f, e
             renamed = len(renamed_keys)
             if renamed == 0 and failed > 0:
                 finish_batch_rename(row["id"], False, f"重命名失败: {last_err}", h)
