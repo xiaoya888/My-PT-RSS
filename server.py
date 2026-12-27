@@ -1330,6 +1330,121 @@ def _organize_collection_torrent(qb, row, t, h, cfg, title, tname, season, tmdb_
 _BATCH_EMPTY_WARNED = set()   # 合集下完但 qB 暂未返回文件列表：同一任务只提示一次
 
 
+def _batch_rename_files(cfg, qb, row, fl, h):
+    """按合集规则给 qB 文件列表改名。
+
+    返回 (改名数, 跳过数, 失败数, 最后错误, 新路径集合)。
+    """
+    title = (row.get("title") or "").strip() or (row.get("item_title") or "")
+    sub_like = {"title": title, "is_movie": False}
+    tmdb_info = {
+        "id": row.get("tmdb_id") or "",
+        "name": title,
+        "first_air_date": row.get("air_date") or "",
+    }
+    existing = {
+        (f.get("name") or "").replace("\\", "/").casefold()
+        for f in fl if f.get("name")
+    }
+    used = set()
+    renamed = 0
+    skipped = 0
+    failed = 0
+    last_err = ""
+    renamed_keys = set()
+    for f in fl:
+        name = (f.get("name") or "").replace("\\", "/").strip()
+        if not name:
+            continue
+        base = os.path.basename(name)
+        ext = os.path.splitext(base)[1] or ".mkv"
+        if not re.search(r"\.(mkv|mp4|avi|ts|m2ts|wmv|flv|mov|webm)$", ext, re.I):
+            continue
+        parsed = parse_collection_episode(name, default_season=row.get("season"))
+        if not parsed:
+            skipped += 1
+            continue
+        season, episode = parsed
+        # 年番跨季折算：S02E01-E52 → S01E53-E104
+        try:
+            off = int(row.get("ep_offset") or 0)
+        except Exception:
+            off = 0
+        src_s = row.get("src_season")
+        if off > 0 and (src_s in (None, "") or int(season or 0) == int(src_s)):
+            tgt_s = row.get("season")
+            if isinstance(tgt_s, int) and tgt_s > 0:
+                season = tgt_s
+            try:
+                episode = episode + off
+            except Exception:
+                pass
+        try:
+            new_base = render_rename_name(
+                cfg, sub_like, {"title": base}, season, episode,
+                tmdb_info, ext,
+            )
+        except Exception:
+            skipped += 1
+            continue
+        old_dir = os.path.dirname(name)
+        new_path = f"{old_dir}/{new_base}" if old_dir else new_base
+        if name.casefold() == new_path.casefold():
+            continue
+        key = new_path.casefold()
+        if key in used or (key in existing and key != name.casefold()):
+            skipped += 1
+            continue
+        ok, msg = qb.rename_file(h, name, new_path)
+        if ok:
+            used.add(key)
+            renamed += 1
+            renamed_keys.add(key)
+        else:
+            failed += 1
+            last_err = msg
+    return renamed, skipped, failed, last_err, renamed_keys
+
+
+def _wait_torrent_moved(qb, h, timeout=30):
+    """等 qB 把任务移动 / 校验完成，避免紧接着的 renameFile 被移动覆盖。"""
+    end = time.time() + timeout
+    last = None
+    while time.time() < end:
+        try:
+            t = qb.torrent(h)
+            if t:
+                last = t
+                st = str(t.get("state") or "").lower()
+                if st and not st.startswith(("moving", "checking", "metadl")):
+                    return t
+        except Exception:
+            pass
+        time.sleep(0.5)
+    return last
+
+
+def _selected_torrent_files(qb, h, fallback):
+    """取已选下载（priority>0）的文件列表，失败时退回 fallback。"""
+    try:
+        fl = qb.files(h) or []
+    except Exception:
+        fl = []
+    if not fl:
+        return fallback
+    if any("priority" in f for f in fl):
+        fl2 = []
+        for f in fl:
+            try:
+                if int(f.get("priority") or 0) > 0:
+                    fl2.append(f)
+            except Exception:
+                fl2.append(f)
+        if fl2:
+            return fl2
+    return fl
+
+
 def process_batch_renames(cfg=None, qb=None):
     """处理合集批量重命名队列（由后台线程每 5 秒调用）。
 
@@ -1401,76 +1516,14 @@ def process_batch_renames(cfg=None, qb=None):
                     finish_batch_rename(row["id"], True, "没有已勾选下载的文件，跳过", h)
                     continue
 
-            sub_like = {"title": title, "is_movie": False}
             tmdb_info = {
                 "id": row.get("tmdb_id") or "",
                 "name": title,
                 "first_air_date": row.get("air_date") or "",
             }
-            existing = {
-                (f.get("name") or "").replace("\\", "/").casefold()
-                for f in fl if f.get("name")
-            }
-            used = set()
-            renamed = 0
-            skipped = 0
-            failed = 0
-            last_err = ""
-            for f in fl:
-                name = (f.get("name") or "").replace("\\", "/").strip()
-                if not name:
-                    continue
-                base = os.path.basename(name)
-                ext = os.path.splitext(base)[1] or ".mkv"
-                if not re.search(r"\.(mkv|mp4|avi|ts|m2ts|wmv|flv|mov|webm)$", ext, re.I):
-                    continue
-                parsed = parse_collection_episode(name, default_season=row.get("season"))
-                if not parsed:
-                    skipped += 1
-                    continue
-                season, episode = parsed
-                # 年番跨季折算：S02E01-E52 → S01E53-E104
-                try:
-                    off = int(row.get("ep_offset") or 0)
-                except Exception:
-                    off = 0
-                src_s = row.get("src_season")
-                if off > 0 and (src_s in (None, "") or int(season or 0) == int(src_s)):
-                    tgt_s = row.get("season")
-                    if isinstance(tgt_s, int) and tgt_s > 0:
-                        season = tgt_s
-                    try:
-                        episode = episode + off
-                    except Exception:
-                        pass
-                try:
-                    new_base = render_rename_name(
-                        cfg, sub_like, {"title": base}, season, episode,
-                        tmdb_info, ext,
-                    )
-                except Exception:
-                    skipped += 1
-                    continue
-                old_dir = os.path.dirname(name)
-                new_path = f"{old_dir}/{new_base}" if old_dir else new_base
-                if name.casefold() == new_path.casefold():
-                    continue
-                key = new_path.casefold()
-                if key in used or (key in existing and key != name.casefold()):
-                    skipped += 1
-                    continue
-                ok, msg = qb.rename_file(h, name, new_path)
-                if ok:
-                    used.add(key)
-                    renamed += 1
-                else:
-                    failed += 1
-                    last_err = msg
-
-            if renamed == 0 and failed > 0:
-                finish_batch_rename(row["id"], False, f"重命名失败: {last_err}", h)
-                log(f"合集批量重命名失败 [{title}]：{last_err}", "WARN", "重命名")
-                continue
+            # 先做收尾整理（任务改名 / 合并进 Season / 移入番剧目录），等 qB 移动落位后再改名：
+            # qB 的 renameFile 和 set_location 都是异步操作，先改名紧接移动会把改名结果丢掉
+            # （文件到新目录后又变回种子原名，大主宰年番2 合集踩过这个坑）。
             org_note = ""
             try:
                 org_note = _organize_collection_torrent(
@@ -1479,6 +1532,29 @@ def process_batch_renames(cfg=None, qb=None):
                 )
             except Exception as e:
                 log(f"合集收尾整理异常 [{title}]: {e}", "WARN", "重命名")
+            if org_note:
+                _wait_torrent_moved(qb, h, timeout=30)
+                time.sleep(0.6)
+                fl = _selected_torrent_files(qb, h, fl)
+            # qB 改名也是异步的：改完等一会儿再取一次文件列表核对，
+            # 名字还没变就再改一次，避免「日志说改了、文件其实没动」。
+            renamed_keys = set()
+            skipped = failed = 0
+            last_err = ""
+            for _attempt in range(3):
+                if _attempt:
+                    time.sleep(1.0)
+                fl = _selected_torrent_files(qb, h, fl)
+                r, s, f, e, keys = _batch_rename_files(cfg, qb, row, fl, h)
+                renamed_keys |= keys
+                skipped, failed, last_err = s, f, e
+                if r == 0:
+                    break
+            renamed = len(renamed_keys)
+            if renamed == 0 and failed > 0:
+                finish_batch_rename(row["id"], False, f"重命名失败: {last_err}", h)
+                log(f"合集批量重命名失败 [{title}]：{last_err}", "WARN", "重命名")
+                continue
             note = f"改名 {renamed} 个" + (f"，跳过 {skipped} 个" if skipped else "")
             if org_note:
                 note += f"，{org_note}"
