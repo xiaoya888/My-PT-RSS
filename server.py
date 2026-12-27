@@ -7766,12 +7766,27 @@ def _preview_source_payload(cfg, items, dedupe=None):
                 m_info = _hit_tmdb(hit) if (hit is not None and hit.get("is_movie")) else None
                 if not m_info:
                     m_info = _guess_tmdb(guess, kind="movie")
+                if not m_info:
+                    # 建议名常是短别名（如「天元突破剧场版第二弹」），TMDB 搜不到时
+                    # 用种子名里的其它候选（英文原名 / 完整中文别名）再查。
+                    for _c in manual_title_candidates(it["title"])[1:]:
+                        m_info = _guess_tmdb(_c, kind="movie")
+                        if m_info:
+                            break
                 if m_info:
                     cat = tmdb_category(m_info, movie=True)
             except Exception:
                 cat = ""
             if not cat:
-                cat = "电影"
+                # TMDB 没匹配到或没标动画时：RSS 明确是 Anime / 动画分类的电影
+                # 仍归「动漫电影」，其余归「电影」。
+                _rc = str(it.get("category") or "").strip()
+                _tt = str(it["title"] or "")
+                if ("anime" in _rc.lower() or "动画" in _rc or "动漫" in _rc
+                        or "[anime]" in _tt.lower()):
+                    cat = "动漫电影"
+                else:
+                    cat = "电影"
         pack = detect_season_pack(it["title"])
         is_pack = bool(pack)
         # 合集集号区间：年番跨季折算（大主宰年番2 → 第 1 季第 53-104 集），
