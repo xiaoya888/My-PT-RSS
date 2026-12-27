@@ -4484,6 +4484,24 @@ def _sync_single_task_label(qb, h, t, row, target):
     return ""
 
 
+def _is_single_video_torrent(files):
+    """种子里是否只有一个正片视频（字幕 / NFO / BDMV 附属小文件不算）。
+
+    电影 Remux 种子常带 BDMV/*.clpi 之类的附属文件，文件总数大于 1，
+    但正片只有一个，任务显示名仍应同步成中文片名。
+    """
+    n = 0
+    for f in files or []:
+        name = (f.get("name") or "").strip().lower()
+        if not name.endswith(_VIDEO_EXT):
+            continue
+        base = os.path.basename(name)
+        if "sample" in base or "trailer" in base:
+            continue
+        n += 1
+    return n == 1
+
+
 def rename_one(qb, row, paths_cfg, claimed=None):
     """处理队列里的一条。返回 (是否完成, 说明, 实际 hash)。"""
     claimed = claimed if claimed is not None else set()
@@ -4503,7 +4521,7 @@ def rename_one(qb, row, paths_cfg, claimed=None):
     # 已经改好了就别重复动；单文件的 qB 显示名顺手同步成中文季集
     if any(os.path.basename(f.get("name") or "") == target for f in fl):
         note = "已符合命名"
-        if len(fl) == 1:
+        if _is_single_video_torrent(fl):
             lbl = _sync_single_task_label(qb, h, t, row, target)
             if lbl:
                 note += f"（任务名→{lbl}）"
@@ -4515,7 +4533,7 @@ def rename_one(qb, row, paths_cfg, claimed=None):
 
     if os.path.basename(main) == target:
         note = "已符合命名"
-        if len(fl) == 1:
+        if _is_single_video_torrent(fl):
             lbl = _sync_single_task_label(qb, h, t, row, target)
             if lbl:
                 note += f"（任务名→{lbl}）"
@@ -4527,7 +4545,7 @@ def rename_one(qb, row, paths_cfg, claimed=None):
 
     # 顺带把 qB 任务列表里的显示名改成中文季集（不带 .mkv）：
     # qB 5.x 的 rename 只改显示名，磁盘文件已经是上面 renameFile 改好的标准 SxxExx 文件名。
-    if len(fl) == 1:
+    if _is_single_video_torrent(fl):
         lbl = _sync_single_task_label(qb, h, t, row, target)
         if lbl:
             return True, f"{os.path.basename(main)} → {target}（任务名→{lbl}）", h
