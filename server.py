@@ -2080,6 +2080,52 @@ def detect_season_pack(title):
     return {"season": season, "total": total}
 
 
+def _pack_title_episode_range(title):
+    """从合集标题里解析明确写出的季内集号区间，返回 (start, end) 或 (None, None)。
+
+    「第01-03集」→ (1, 3)；「全16集」→ (1, 16)。只用于合集卡片显示，
+    解析不到就返回空，由 TMDB 季集数兜底。
+    """
+    t = str(title or "")
+    m = re.search(r"第\s*0*(\d{1,4})\s*[-~—–至到]\s*0*(\d{1,4})\s*[集话話]", t)
+    if m:
+        try:
+            a, b = int(m.group(1)), int(m.group(2))
+            if 0 < a <= b:
+                return a, b
+        except Exception:
+            pass
+    m = re.search(r"全\s*0*(\d{1,4})\s*[集话話]", t)
+    if m:
+        try:
+            n = int(m.group(1))
+            if n > 0:
+                return 1, n
+        except Exception:
+            pass
+    return None, None
+
+
+def _tmdb_season_ep_count(info, season):
+    """从 TMDB 详情里取指定季的集数（取不到返回 0）。"""
+    if not isinstance(info, dict):
+        return 0
+    try:
+        sn = int(season or 1)
+    except Exception:
+        sn = 1
+    for s in info.get("seasons") or []:
+        if not isinstance(s, dict):
+            continue
+        try:
+            if int(s.get("season_number") or 0) == sn:
+                n = int(s.get("episode_count") or 0)
+                return n if n > 0 else 0
+        except Exception:
+            continue
+    return 0
+
+
 def parse_episode(title, sub=None):
     """从种子标题里解析出 (番剧名, 季, 集)。
 
@@ -2317,6 +2363,10 @@ def _clean_suggest_alias(s):
     s = re.sub(r"\s*[【\[].*$", "", s)
     s = s.rstrip(_wrap_chars)
     s = re.sub(r"^(?:日漫|动漫|动画|国漫|电影|剧场版|番剧|电视剧|美剧|英剧|韩剧|日剧)\s*[:：]\s*", "", s)
+    # 分类前缀不带冒号也去掉（M-Team 常见「国漫 万相之王 第1季 第01-03集」）
+    s = re.sub(r"^(?:日漫|国漫|美漫|韩漫|动漫|动画|番剧)\s+", "", s)
+    # 末尾「*转自公网GM-Team*」这类搬运标记清掉，否则集数/季号尾巴去不掉
+    s = re.sub(r"\s*[*＊][^*＊]{1,40}[*＊]\s*$", "", s)
     # 「武动乾坤 第七季 S07E05 4K 10bit」→ 去掉季集标记之后的所有画质噪声
     s = re.sub(r"\s+[Ss]\d{1,2}\s*[Ee]\d{1,4}.*$", "", s)
     # 「雪中悍刀行 第03集 / 第1-3集 / 第68话 / 全12集」→ 去掉集数尾巴
@@ -7710,31 +7760,53 @@ def _preview_source_payload(cfg, items, dedupe=None):
         is_movie = guess_is_movie(it["title"], it.get("category") or "")
         pack = detect_season_pack(it["title"])
         is_pack = bool(pack)
-        # 年番合集跨季折算：TMDB 只有第 1 季、标题写第 2 季（全 52 集）时，
-        # 归到第 1 季并把集号区间后移（大主宰年番2 → 第 1 季第 53-104 集）。
+        # 合集集号区间：年番跨季折算（大主宰年番2 → 第 1 季第 53-104 集），
+        # 普通合集展示标题里的全N集 / 第a-b集，标题没写就读 TMDB 该季集数。
         pack_offset = 0
         pack_start = None
         pack_end = None
         if is_pack:
             try:
                 p_sn = season if season not in (None, "") else (pack or {}).get("season")
+                p_total = (pack or {}).get("total")
+                rng_a, rng_b = _pack_title_episode_range(it["title"])
+                # 跨季折算判断所需的本批集数（标题写了区间时用区间长度）
+                p_cnt = p_total
+                if not p_cnt and rng_b:
+                    p_cnt = int(rng_b) - int(rng_a or 1) + 1
+                p_info = None
                 if p_sn is not None and int(p_sn) >= 2:
                     p_info = _hit_tmdb(hit) if hit is not None else None
                     if not p_info:
                         p_info = _guess_tmdb(guess)
-                    p_end = (pack or {}).get("total")
                     _ps, _poff = _collection_abs_season_map(
                         p_info, p_sn, (p_info or {}).get("name") or guess or "",
-                        it["title"], p_end)
+                        it["title"], p_cnt)
                     if _poff:
                         season = _ps
                         pack_offset = int(_poff)
-                        pack_start = pack_offset + 1
-                        if p_end:
-                            try:
-                                pack_end = pack_offset + int(p_end)
-                            except Exception:
-                                pack_end = None
+                        if p_total:
+                            pack_start = pack_offset + 1
+                            pack_end = pack_offset + int(p_total)
+                        elif rng_b:
+                            pack_start = pack_offset + int(rng_a or 1)
+                            pack_end = pack_offset + int(rng_b)
+                if pack_start is None:
+                    if rng_b:
+                        pack_start = int(rng_a or 1)
+                        pack_end = int(rng_b)
+                    elif p_total:
+                        pack_start = 1
+                        pack_end = int(p_total)
+                    else:
+                        if p_info is None:
+                            p_info = _hit_tmdb(hit) if hit is not None else None
+                            if not p_info:
+                                p_info = _guess_tmdb(guess)
+                        cnt = _tmdb_season_ep_count(p_info, p_sn or 1)
+                        if cnt:
+                            pack_start = 1
+                            pack_end = cnt
             except Exception:
                 pass
         try:
@@ -7785,6 +7857,7 @@ def _preview_source_payload(cfg, items, dedupe=None):
                     "is_movie": is_movie,
                     "is_pack": bool(pack),
                     "pack_total": (pack or {}).get("total"),
+                    "pack_offset": pack_offset,
                     "pack_start": pack_start,
                     "pack_end": pack_end,
                 }

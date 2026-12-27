@@ -4196,7 +4196,9 @@ function renderPvSuggestions(){
       const hasRange = g.pack_start != null && g.pack_end != null;
       if(hasRange) pk += ' · 第 ' + esc(String(g.pack_start)) + '-' + esc(String(g.pack_end)) + ' 集';
       const tip = hasRange
-        ? '整季合集（Season Pack）：对应 TMDB 第 ' + esc(String(g.season || 1)) + ' 季第 ' + esc(String(g.pack_start)) + '-' + esc(String(g.pack_end)) + ' 集（年番跨季折算），下载整个种子后自动逐集改名并整理到 Season 目录'
+        ? '整季合集（Season Pack）：对应 TMDB 第 ' + esc(String(g.season || 1)) + ' 季第 ' + esc(String(g.pack_start)) + '-' + esc(String(g.pack_end)) + ' 集'
+          + (Number(g.pack_offset) > 0 ? '（年番跨季折算）' : '')
+          + '，下载整个种子后自动逐集改名并整理到 Season 目录'
         : '整季合集（Season Pack）：下载整个种子后自动逐集改名并整理到 Season 目录';
       kinds.push(`<span class="pv-suggest-kind is-pack" title="${tip}">${pk}</span>`);
     }
@@ -4236,7 +4238,7 @@ function pvCardHtml(it, idx){
   if(it.is_pack){
     chips.push(`<span class="pv-chip is-ep" title="整季合集（Season Pack）：下载整个种子后自动逐集改名并整理到 Season 目录">合集</span>`);
     if(it.pack_start != null && it.pack_end != null){
-      chips.push(`<span class="pv-chip is-ep" title="年番跨季折算后对应的 TMDB 集号区间">第 ${esc(String(it.pack_start))}-${esc(String(it.pack_end))} 集</span>`);
+      chips.push(`<span class="pv-chip is-ep" title="整季合集对应的集号区间（年番跨季时自动后移）">第 ${esc(String(it.pack_start))}-${esc(String(it.pack_end))} 集</span>`);
     }
   }
   if(epTxt) chips.push(`<span class="pv-chip is-ep">${esc(epTxt)}</span>`);
