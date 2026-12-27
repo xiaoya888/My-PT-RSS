@@ -7707,19 +7707,19 @@ def _preview_source_payload(cfg, items, dedupe=None):
         tmdb_infos[st] = info
         return info
 
-    def _guess_tmdb(name):
-        """未订阅条目（预览建议）按推荐名查 TMDB 详情（走缓存，用于年番合集折算）。"""
+    def _guess_tmdb(name, kind="tv"):
+        """未订阅条目（预览建议）按推荐名查 TMDB 详情（走缓存，用于年番合集折算 / 类型标注）。"""
         if not name:
             return None
-        gk = "g:" + name
+        gk = ("gm:" if kind == "movie" else "g:") + name
         if gk in tmdb_infos:
             return tmdb_infos[gk]
         info = None
         try:
-            hit0 = tmdb_lookup(cfg, name, kind="tv")
+            hit0 = tmdb_lookup(cfg, name, kind=kind)
             if isinstance(hit0, dict):
                 tid = str(hit0.get("id") or "").strip()
-                info = tmdb_detail(cfg, tid, "tv") if tid else hit0
+                info = tmdb_detail(cfg, tid, kind) if tid else hit0
                 if not isinstance(info, dict):
                     info = hit0
         except Exception:
@@ -7758,6 +7758,20 @@ def _preview_source_payload(cfg, items, dedupe=None):
             except Exception:
                 pass
         is_movie = guess_is_movie(it["title"], it.get("category") or "")
+        # 电影细分类型：按 TMDB movie 详情区分 动漫电影 / 电影 / 纪录片，
+        # 避免动画电影在预览里一律显示成「电影」，以后订阅真人电影 / 电视剧也不会混淆。
+        cat = ""
+        if is_movie:
+            try:
+                m_info = _hit_tmdb(hit) if (hit is not None and hit.get("is_movie")) else None
+                if not m_info:
+                    m_info = _guess_tmdb(guess, kind="movie")
+                if m_info:
+                    cat = tmdb_category(m_info, movie=True)
+            except Exception:
+                cat = ""
+            if not cat:
+                cat = "电影"
         pack = detect_season_pack(it["title"])
         is_pack = bool(pack)
         # 合集集号区间：年番跨季折算（大主宰年番2 → 第 1 季第 53-104 集），
@@ -7825,6 +7839,7 @@ def _preview_source_payload(cfg, items, dedupe=None):
             "seeders": it["seeders"],
             "category": it["category"],
             "is_movie": is_movie,
+            "cat": cat,
             "pub": it.get("pub") or "",
             "pub_ts": it.get("pub_ts") or 0,
             "match": hit.get("title") if hit else "",
@@ -7855,6 +7870,7 @@ def _preview_source_payload(cfg, items, dedupe=None):
                     "item_idx": len(out) - 1,
                     "season": season or None,
                     "is_movie": is_movie,
+                    "cat": cat,
                     "is_pack": bool(pack),
                     "pack_total": (pack or {}).get("total"),
                     "pack_offset": pack_offset,
@@ -7868,6 +7884,8 @@ def _preview_source_payload(cfg, items, dedupe=None):
                 g["free"] += 1
             if g.get("season") is None and season:
                 g["season"] = season
+            if cat and not g.get("cat"):
+                g["cat"] = cat
             # 电影/合集标记只跟代表条目（item_idx，点「订阅」用的那条）走，
             # 同系列里混入一条电影/合集不会把整个分组标成电影。
 

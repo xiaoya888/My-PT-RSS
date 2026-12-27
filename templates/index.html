@@ -4190,7 +4190,10 @@ function renderPvSuggestions(){
   const chips = shown.map((g, gi)=>{
     const cnt = g.count > 1 ? `<span class="pv-suggest-cnt">${g.count} 条</span>` : '';
     const kinds = [];
-    if(g.is_movie) kinds.push('<span class="pv-suggest-kind" title="按电影 / 剧场版处理：TMDB 查 movie">电影</span>');
+    if(g.is_movie){
+      const gcat = String(g.cat || '电影').trim();
+      kinds.push(`<span class="pv-suggest-kind" title="类型：${esc(gcat)}（按电影 / 剧场版处理，TMDB 查 movie）">${esc(gcat)}</span>`);
+    }
     if(g.is_pack){
       let pk = g.season ? ('第 ' + esc(String(g.season)) + ' 季 合集') : '合集';
       const hasRange = g.pack_start != null && g.pack_end != null;
@@ -4233,7 +4236,10 @@ function pvCardHtml(it, idx){
   const tone = pvTone(it);
   const q = PV_QUERY;
   const chips = [];
-  if(it.is_movie) chips.push('<span class="pv-chip is-movie" title="剧场版 / 电影：TMDB 按 movie 查询，保存时套用剧场版路径模板">电影</span>');
+  if(it.is_movie){
+    const mcat = String(it.cat || '电影').trim();
+    chips.push(`<span class="pv-chip is-movie" title="类型：${esc(mcat)}（剧场版 / 电影：TMDB 按 movie 查询，保存时套用剧场版路径模板）">${esc(mcat)}</span>`);
+  }
   const epTxt = pvSortText(it);
   if(it.is_pack){
     chips.push(`<span class="pv-chip is-ep" title="整季合集（Season Pack）：下载整个种子后自动逐集改名并整理到 Season 目录">合集</span>`);
@@ -4264,7 +4270,7 @@ function pvCardHtml(it, idx){
     ? (it.pass ? '通过，可自动下载' : (it.why || '未通过'))
     : (it.pass ? '当前过滤条件下可通过' : (it.why || '当前过滤条件下也会被跳过'));
   const parsed = it.suggest
-    ? `${it.suggest}${it.is_movie ? ' · 电影（TMDB movie）' : (it.season ? ' · 第 ' + it.season + ' 季' : '')}${it.is_pack ? (' · 整季合集' + (it.pack_start != null && it.pack_end != null ? '（第 ' + it.pack_start + '-' + it.pack_end + ' 集）' : '') + ' · 下载后逐集改名') : (!it.is_movie && it.episode != null ? ' · 第 ' + it.episode + ' 集' : '')}`
+    ? `${it.suggest}${it.is_movie ? ' · ' + (it.cat || '电影') + '（TMDB movie）' : (it.season ? ' · 第 ' + it.season + ' 季' : '')}${it.is_pack ? (' · 整季合集' + (it.pack_start != null && it.pack_end != null ? '（第 ' + it.pack_start + '-' + it.pack_end + ' 集）' : '') + ' · 下载后逐集改名') : (!it.is_movie && it.episode != null ? ' · 第 ' + it.episode + ' 集' : '')}`
     : '—';
 
   return `<article class="pv-card tone-${tone}${expanded ? ' expanded' : ''}" data-pv-idx="${idx}">
@@ -4507,7 +4513,7 @@ function prefillSubModalFromItem(it){
   if(from){
     from.style.display = '';
     from.innerHTML = `<span class="se-from-tag">来自 RSS 预览</span><span class="se-from-title">${esc(it.title)}</span>
-      <div class="se-from-note">已填入订阅名与匹配关键词${it.is_movie ? '，识别为电影 / 剧场版（TMDB 按 movie 查询）' : ''}${it.is_pack ? '，识别为整季合集：下载整个种子后自动逐集改名并归入 Season 目录' : ''}${it.season ? '，季数：第 ' + esc(String(it.season)) + ' 季' : ''}${guess ? '' : '（未能自动解析，请手动填写）'}</div>`;
+      <div class="se-from-note">已填入订阅名与匹配关键词${it.is_movie ? '，识别为' + esc(String(it.cat || '电影')) + '（TMDB 按 movie 查询）' : ''}${it.is_pack ? '，识别为整季合集：下载整个种子后自动逐集改名并归入 Season 目录' : ''}${it.season ? '，季数：第 ' + esc(String(it.season)) + ' 季' : ''}${guess ? '' : '（未能自动解析，请手动填写）'}</div>`;
   }
   const hh = document.getElementById('m_tmdb_hint');
   if(hh) hh.innerHTML = '';
@@ -5042,7 +5048,7 @@ function dlCardHtml(it, hideTags, opts){
   const pname = nameOverride || dlDisplayName(it);
   const orig = String(it.name || '');
   const showOrig = !!(it.manual_title && orig && orig !== it.manual_title);
-  const kindBadge = it.is_collection ? '合集' : (it.manual_kind === 'movie' ? '电影' : '');
+  const kindBadge = it.is_collection ? '合集' : (it.manual_kind === 'movie' ? String(it.cat || '电影').trim() : '');
   const season = Number(it.season);
   const pnameHasSeason = /第\s*[0-9一二三四五六七八九十百两]+\s*[季部]|Season\s*\d|S\d{1,2}/i.test(pname);
   const seasonChip = (Number.isFinite(season) && season > 0 && !pnameHasSeason && !opts.hideSeason
