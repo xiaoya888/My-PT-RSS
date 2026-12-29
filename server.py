@@ -3322,7 +3322,7 @@ def _preview_tmdb_for_sub(cfg, sub):
 
 
 def _preview_tmdb_lookup(cfg, name, kind="tv"):
-    """预览专用：未订阅条目的 TMDB 信息先读本地缓存（含过期，不含负缓存），没有才联网。"""
+    """预览专用：未订阅条目的 TMDB 信息先读本地缓存（含过期），没有才联网；30 分钟内的负缓存直接复用。"""
     name = str(name or "").strip()
     if not name:
         return None
@@ -3330,12 +3330,22 @@ def _preview_tmdb_lookup(cfg, name, kind="tv"):
     cache = _load_tmdb_cache()
     lang = t.get("language") or "zh-CN"
     hit = None
+    now = time.time()
     for lk in {str(t.get("language")), lang}:
         for karg in ((kind or "auto"), "auto"):
             cand = cache.get(f"{name}|{lk}|{karg}")
-            if isinstance(cand, dict) and not cand.get("_miss") and cand.get("id"):
-                hit = cand
-                break
+            if isinstance(cand, dict):
+                if cand.get("_miss"):
+                    # 30 分钟内已知搜不到：别再联网重搜（上次刷新已经付过代价了）
+                    try:
+                        if now - float(cand.get("_ts") or 0) < TMDB_MISS_TTL:
+                            return None
+                    except Exception:
+                        pass
+                    continue
+                if cand.get("id"):
+                    hit = cand
+                    break
         if hit:
             break
     if hit:
@@ -3802,7 +3812,28 @@ def fetch_all_rss_items(cfg, sources=None):
     return items, results
 
 
-def fetch_rss(url, cfg=None):
+_RSS_SESSION_LOCK = threading.Lock()
+_RSS_SESSIONS = {}
+
+
+def _rss_session(cfg):
+    """RSS 抓取复用连接（keep-alive）：省掉每次刷新对每个源的 DNS+TCP+TLS 握手。"""
+    key = net_proxy(cfg or {}) if cfg is not None else ""
+    with _RSS_SESSION_LOCK:
+        s = _RSS_SESSIONS.get(key)
+        if s is None:
+            s = net_session(cfg) if cfg is not None else requests.Session()
+            try:
+                a = s.get_adapter("https://")
+                a._pool_connections = 8
+                a._pool_maxsize = 8
+            except Exception:
+                pass
+            _RSS_SESSIONS[key] = s
+        return s
+
+
+def fetch_rss(url, cfg=None, timeout=25):
     # 直接把种子下载直链（/api/rss/dlv2?... 或 download.php / .torrent）填成
     # RSS 源地址时，先给出明确提示，不去请求再看一堆签名/格式报错。
     if dlv2_tid(url) or re.search(r"/download\.php|\.torrent(?:$|\?)", url or "", re.I):
@@ -3815,11 +3846,25 @@ def fetch_rss(url, cfg=None):
         "User-Agent": "Mozilla/5.0 (compatible; mtrss/1.0)",
         "Accept": "application/rss+xml, application/xml, text/xml, */*",
     }
-    r = (net_session(cfg) if cfg is not None else requests.Session()).get(
-        url, headers=headers, timeout=30
+    # 总超时：按块读取并检查截止时间，避免某个源慢慢吐数据时把整次预览拖到几分钟。
+    deadline = time.time() + max(3, int(timeout))
+    r = _rss_session(cfg).get(
+        url, headers=headers, timeout=(5, 10), stream=True
     )
-    r.raise_for_status()
-    body = r.content
+    try:
+        r.raise_for_status()
+        chunks = []
+        for chunk in r.iter_content(65536):
+            if chunk:
+                chunks.append(chunk)
+            if time.time() > deadline:
+                raise requests.exceptions.Timeout(f"下载超时（>{timeout}s）")
+        body = b"".join(chunks)
+    finally:
+        try:
+            r.close()
+        except Exception:
+            pass
     # 把 RSS 地址错填成种子直链（/api/rss/dlv2?... 或 .torrent）时给出明确提示
     head0 = body[:260].lstrip()
     if head0.startswith(b"d") and b"4:info" in body[:4096]:
@@ -8110,7 +8155,8 @@ def _preview_source_payload(cfg, items, dedupe=None, shared=None):
 
 def _preview_fetch_one(cfg, src):
     try:
-        return parse_items(fetch_rss(src.get("url") or "", cfg)), None
+        # 预览是交互式请求：单个源最多等 10 秒，慢源失败不影响其它源返回
+        return parse_items(fetch_rss(src.get("url") or "", cfg, timeout=10)), None
     except Exception as e:
         return [], e
 
@@ -8123,6 +8169,7 @@ def api_preview():
     前端按源分标签页展示，互不混在一起。
     """
     cfg = load_config()
+    req_ts = time.time()
     srcs = build_rss_sources(cfg)
     if not srcs:
         return jsonify({"ok": False, "msg": "未配置 RSS 地址"})
@@ -8144,8 +8191,11 @@ def api_preview():
         return jsonify({"ok": False, "msg": "预览正在抓取，请稍后再试"})
     try:
         cached2 = _PREVIEW_CACHE.get("data")
-        if (not fresh and isinstance(cached2, dict)
-                and time.time() - float(_PREVIEW_CACHE.get("ts") or 0) < PREVIEW_CACHE_TTL):
+        cached_ts = float(_PREVIEW_CACHE.get("ts") or 0)
+        if isinstance(cached2, dict) and (
+                (not fresh and time.time() - cached_ts < PREVIEW_CACHE_TTL)
+                or (fresh and cached_ts >= req_ts)):
+            # fresh=1：等锁期间已有别的请求刷新完了，直接复用这份新结果，不再重复抓一遍
             return _preview_json_resp(cached2, "hit")
         try:
             data = _build_preview_payload(cfg, srcs)
@@ -8170,7 +8220,18 @@ def _preview_json_resp(data, state="miss"):
     # 浏览器/代理不缓存，但服务端有 15 秒短缓存；刷新按钮带 fresh=1 强制重抓
     resp.headers["Cache-Control"] = "no-store, max-age=0"
     resp.headers["X-Preview-Cache"] = state
+    if state == "miss":
+        try:
+            _t = str(_PREVIEW_TIMING.get("text") or "")
+            if _t:
+                # 只放 ASCII，避免响应头编码失败导致整个响应发不出去
+                resp.headers["X-Preview-Timing"] = _t.encode("ascii", "replace").decode("ascii")
+        except Exception:
+            pass
     return resp
+
+
+_PREVIEW_TIMING = {"text": ""}
 
 
 def _build_preview_payload(cfg, srcs):
@@ -8183,22 +8244,27 @@ def _build_preview_payload(cfg, srcs):
     tmdb_shared = {}
 
     def _work(idx, src, nm):
+        _t0 = time.time()
         items, err = _preview_fetch_one(cfg, src)
+        _t1 = time.time()
         if err is not None:
             return {
                 "index": idx, "name": nm, "ok": False,
                 "msg": f"抓取失败: {err}", "total": 0,
                 "items": [], "suggestions": [], "fetched_at": now,
+                "_t": (nm, _t1 - _t0, 0.0),
             }
         # 标出每条条目来自哪个 RSS 源：订阅限定了 rss_source 时只匹配自己选的源
         for _it in items:
             if isinstance(_it, dict):
                 _it["_source"] = nm
         out, suggestions = _preview_source_payload(cfg, items, dedupe, shared=tmdb_shared)
+        _t2 = time.time()
         return {
             "index": idx, "name": nm, "ok": True, "msg": "",
             "total": len(items), "items": out,
             "suggestions": suggestions, "fetched_at": now,
+            "_t": (nm, _t1 - _t0, _t2 - _t1),
         }
 
     names = [(s.get("name") or f"RSS {i + 1}") for i, s in enumerate(srcs)]
@@ -8210,6 +8276,14 @@ def _build_preview_payload(cfg, srcs):
             futs = [ex.submit(_work, i, s, names[i]) for i, s in enumerate(srcs)]
             sources_out = [f.result() for f in futs]
 
+    _ts = []
+    for so in sources_out:
+        _tt = so.pop("_t", None)
+        if _tt:
+            # HTTP 头只能放 latin-1，源名里的中文替换掉，否则 WSGI 发响应头会直接崩
+            _nm = re.sub(r"[^\x20-\x7e]", "_", str(_tt[0] or ""))[:24]
+            _ts.append("%s fetch=%.2fs payload=%.2fs" % (_nm, _tt[1], _tt[2]))
+    _PREVIEW_TIMING["text"] = " | ".join(_ts)
     any_ok = False
     total_all = 0
     for so in sources_out:
