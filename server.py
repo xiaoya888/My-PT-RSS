@@ -2537,6 +2537,20 @@ def _is_category_label(c):
         return True
     if any(w in base for w in _META_LABEL_WORDS):
         return True
+    # 季度/档期标签（「2026年4月新番」「4月新番」「2026新番合集」）不是片名
+    if re.fullmatch(
+        r"(?:(?:19|20)\d{2}\s*年?\s*)?(?:\d{1,2}\s*月\s*)?"
+        r"(?:新番|新番组|新番剧|新番合集|新番列表|番剧|合集|全集)"
+        r"(?:\s*(?:合集|全集|列表|推荐))?",
+        base,
+    ):
+        return True
+    if re.fullmatch(
+        r"(?:(?:19|20)\d{2}\s*年?\s*)?(?:春|夏|秋|冬)(?:季)?(?:新番|番剧|动画)?"
+        r"(?:\s*(?:合集|全集))?",
+        base,
+    ):
+        return True
     if re.fullmatch(r"(?:第?\s*\d+\s*[集话話期回]|[Ss]\d+E\d+|\d+[pPiI]|N/A)", base, re.I):
         return True
     return False
