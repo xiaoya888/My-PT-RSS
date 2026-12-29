@@ -4375,7 +4375,7 @@ async function loadPreview(manual){
   }
   setPvLoading(true);
   try{
-    const r = await api('/api/preview');
+    const r = await api('/api/preview' + (manual ? '?fresh=1' : ''));
     if(!r || !r.ok){
       if(r && Array.isArray(r.sources) && r.sources.length){
         PV_SOURCES = r.sources;

@@ -2836,6 +2836,8 @@ def render_rename_name(cfg, sub, item, season, episode, tmdb, ext=".mkv"):
 TMDB_CACHE_PATH = os.path.join(DATA_DIR, "tmdb_cache.json")
 # 详情缓存（完结状态 / 各季集数）有效期：过期后重新拉取，才能及时发现作品完结或续订
 TMDB_DETAIL_TTL = 6 * 3600
+# 搜索没结果的负缓存时间：预览里未匹配的电影/合集以前每次都重新搜 TMDB，太慢
+TMDB_MISS_TTL = 30 * 60
 _tmdb_cache = None
 _tmdb_lock = threading.Lock()
 
@@ -3179,7 +3181,13 @@ def tmdb_lookup(cfg, query, kind=None):
     cache = _load_tmdb_cache()
     ck = f"{q}|{t.get('language')}|{kind or 'auto'}"
     hit = cache.get(ck)
-    if hit:
+    if isinstance(hit, dict) and hit.get("_miss"):
+        try:
+            if time.time() - float(hit.get("_ts") or 0) < TMDB_MISS_TTL:
+                return None
+        except Exception:
+            return None
+    elif hit:
         return hit
     try:
         best = tmdb_best(cfg, q, kind=kind)
@@ -3187,6 +3195,9 @@ def tmdb_lookup(cfg, query, kind=None):
         log(f"TMDB 查询失败（{q}）: {e}", "WARN", "TMDB")
         return None
     if not best:
+        with _tmdb_lock:
+            cache[ck] = {"_miss": True, "_ts": int(time.time())}
+            _save_tmdb_cache(cache)
         return None
     with _tmdb_lock:
         cache[ck] = best
@@ -3288,6 +3299,62 @@ def _tmdb_cached_sub_info(cfg, sub):
     kind_arg = "movie" if sub.get("is_movie") else "auto"
     hit = cache.get(f"{title}|{lang}|{kind_arg}")
     return _tmdb_cached_full(cache, hit, lang)
+
+
+def _preview_tmdb_for_sub(cfg, sub):
+    """预览专用：订阅的 TMDB 信息优先读本地缓存（过期的也用），缓存没有才联网。
+
+    预览只是展示用，没必要每次刷新都去 TMDB 拉一遍订阅详情；
+    完结状态等由后台同步任务按 TTL 正常刷新。
+    """
+    if not isinstance(sub, dict):
+        return None
+    try:
+        info = _tmdb_cached_sub_info(cfg, sub)
+    except Exception:
+        info = None
+    if info:
+        return info
+    try:
+        return tmdb_for_sub(cfg, sub)
+    except Exception:
+        return None
+
+
+def _preview_tmdb_lookup(cfg, name, kind="tv"):
+    """预览专用：未订阅条目的 TMDB 信息先读本地缓存（含过期，不含负缓存），没有才联网。"""
+    name = str(name or "").strip()
+    if not name:
+        return None
+    t = cfg.get("tmdb") or {}
+    cache = _load_tmdb_cache()
+    lang = t.get("language") or "zh-CN"
+    hit = None
+    for lk in {str(t.get("language")), lang}:
+        for karg in ((kind or "auto"), "auto"):
+            cand = cache.get(f"{name}|{lk}|{karg}")
+            if isinstance(cand, dict) and not cand.get("_miss") and cand.get("id"):
+                hit = cand
+                break
+        if hit:
+            break
+    if hit:
+        full = _tmdb_cached_full(cache, hit, lang)
+        return full or hit
+    try:
+        hit0 = tmdb_lookup(cfg, name, kind=kind)
+    except Exception:
+        hit0 = None
+    if not isinstance(hit0, dict):
+        return None
+    tid = str(hit0.get("id") or "").strip()
+    if not tid:
+        return hit0
+    try:
+        info = tmdb_detail(cfg, tid, kind)
+    except Exception:
+        info = None
+    return info if isinstance(info, dict) else hit0
 
 
 def _sub_cat_map_from_cache(cfg):
@@ -7791,13 +7858,16 @@ def _preview_is_done(it, guess, hit, parsed_series, skey, season, episode,
     return False
 
 
-def _preview_source_payload(cfg, items, dedupe=None):
-    """把单个 RSS 源的条目解析成预览所需的数据（匹配订阅、过滤、建议分组）。"""
+def _preview_source_payload(cfg, items, dedupe=None, shared=None):
+    """把单个 RSS 源的条目解析成预览所需的数据（匹配订阅、过滤、建议分组）。
+
+    shared 为多个 RSS 源共用的 TMDB 结果备忘字典（同一部作品不会每个源各查一遍）。
+    """
     subs = cfg.get("subscriptions") or []
     flt = cfg.get("filter") or {}
     out = []
     groups = {}
-    tmdb_infos = {}
+    tmdb_infos = shared if isinstance(shared, dict) else {}
 
     def _hit_tmdb(s):
         if not isinstance(s, dict):
@@ -7806,27 +7876,21 @@ def _preview_source_payload(cfg, items, dedupe=None):
         if st in tmdb_infos:
             return tmdb_infos[st]
         try:
-            info = tmdb_for_sub(cfg, s)
+            info = _preview_tmdb_for_sub(cfg, s)
         except Exception:
             info = None
         tmdb_infos[st] = info
         return info
 
     def _guess_tmdb(name, kind="tv"):
-        """未订阅条目（预览建议）按推荐名查 TMDB 详情（走缓存，用于年番合集折算 / 类型标注）。"""
+        """未订阅条目（预览建议）按推荐名查 TMDB 详情（优先本地缓存，用于年番合集折算 / 类型标注）。"""
         if not name:
             return None
         gk = ("gm:" if kind == "movie" else "g:") + name
         if gk in tmdb_infos:
             return tmdb_infos[gk]
-        info = None
         try:
-            hit0 = tmdb_lookup(cfg, name, kind=kind)
-            if isinstance(hit0, dict):
-                tid = str(hit0.get("id") or "").strip()
-                info = tmdb_detail(cfg, tid, kind) if tid else hit0
-                if not isinstance(info, dict):
-                    info = hit0
+            info = _preview_tmdb_lookup(cfg, name, kind=kind)
         except Exception:
             info = None
         tmdb_infos[gk] = info
@@ -8062,60 +8126,105 @@ def api_preview():
     srcs = build_rss_sources(cfg)
     if not srcs:
         return jsonify({"ok": False, "msg": "未配置 RSS 地址"})
-    try:
-        if len(srcs) == 1:
-            fetched = [_preview_fetch_one(cfg, srcs[0])]
-        else:
-            from concurrent.futures import ThreadPoolExecutor
-            with ThreadPoolExecutor(max_workers=min(4, len(srcs))) as ex:
-                futs = [ex.submit(_preview_fetch_one, cfg, s) for s in srcs]
-                fetched = [f.result() for f in futs]
-    except Exception as e:
-        return jsonify({"ok": False, "msg": f"抓取失败: {e}"})
+    fresh = str(request.args.get("fresh") or "").strip().lower() in ("1", "true", "yes")
+    cached = _PREVIEW_CACHE.get("data")
+    if (not fresh and isinstance(cached, dict)
+            and time.time() - float(_PREVIEW_CACHE.get("ts") or 0) < PREVIEW_CACHE_TTL):
+        return _preview_json_resp(cached, "hit")
 
-    now = time.strftime("%H:%M:%S")
+    # 同一时间只放一个请求去抓：多个标签页/连点刷新时不会把 RSS 和 TMDB 查多遍。
+    # 已有旧结果时，后台正在刷新的请求不等锁，直接先给旧结果。
+    if not fresh and isinstance(cached, dict):
+        got = _PREVIEW_LOCK.acquire(blocking=False)
+    else:
+        got = _PREVIEW_LOCK.acquire(timeout=60)
+    if not got:
+        if not fresh and isinstance(cached, dict):
+            return _preview_json_resp(cached, "stale")
+        return jsonify({"ok": False, "msg": "预览正在抓取，请稍后再试"})
+    try:
+        cached2 = _PREVIEW_CACHE.get("data")
+        if (not fresh and isinstance(cached2, dict)
+                and time.time() - float(_PREVIEW_CACHE.get("ts") or 0) < PREVIEW_CACHE_TTL):
+            return _preview_json_resp(cached2, "hit")
+        try:
+            data = _build_preview_payload(cfg, srcs)
+        except Exception as e:
+            return jsonify({"ok": False, "msg": f"抓取失败: {e}"})
+        if data is None:
+            return jsonify({"ok": False, "msg": "未配置 RSS 地址"})
+        _PREVIEW_CACHE["ts"] = time.time()
+        _PREVIEW_CACHE["data"] = data
+        return _preview_json_resp(data, "miss")
+    finally:
+        _PREVIEW_LOCK.release()
+
+
+_PREVIEW_CACHE = {"ts": 0.0, "data": None}
+_PREVIEW_LOCK = threading.Lock()
+PREVIEW_CACHE_TTL = 15  # 秒：短时间内重复打开/切换预览页直接复用，手动刷新（?fresh=1）绕过
+
+
+def _preview_json_resp(data, state="miss"):
+    resp = jsonify(data)
+    # 浏览器/代理不缓存，但服务端有 15 秒短缓存；刷新按钮带 fresh=1 强制重抓
+    resp.headers["Cache-Control"] = "no-store, max-age=0"
+    resp.headers["X-Preview-Cache"] = state
+    return resp
+
+
+def _build_preview_payload(cfg, srcs):
+    """抓取所有 RSS 源并解析；每个源的抓取+解析放同一线程并行，TMDB 结果跨源共用。"""
     try:
         dedupe = load_preview_dedupe()
     except Exception:
         dedupe = None
-    sources_out = []
-    any_ok = False
-    total_all = 0
-    for idx, (src, (items, err)) in enumerate(zip(srcs, fetched)):
-        nm = src.get("name") or f"RSS {idx + 1}"
+    now = time.strftime("%H:%M:%S")
+    tmdb_shared = {}
+
+    def _work(idx, src, nm):
+        items, err = _preview_fetch_one(cfg, src)
         if err is not None:
-            sources_out.append({
+            return {
                 "index": idx, "name": nm, "ok": False,
                 "msg": f"抓取失败: {err}", "total": 0,
                 "items": [], "suggestions": [], "fetched_at": now,
-            })
-            continue
-        any_ok = True
-        total_all += len(items)
+            }
         # 标出每条条目来自哪个 RSS 源：订阅限定了 rss_source 时只匹配自己选的源
         for _it in items:
             if isinstance(_it, dict):
                 _it["_source"] = nm
-        out, suggestions = _preview_source_payload(cfg, items, dedupe)
-        sources_out.append({
+        out, suggestions = _preview_source_payload(cfg, items, dedupe, shared=tmdb_shared)
+        return {
             "index": idx, "name": nm, "ok": True, "msg": "",
             "total": len(items), "items": out,
             "suggestions": suggestions, "fetched_at": now,
-        })
+        }
 
+    names = [(s.get("name") or f"RSS {i + 1}") for i, s in enumerate(srcs)]
+    if len(srcs) == 1:
+        sources_out = [_work(0, srcs[0], names[0])]
+    else:
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=min(4, len(srcs))) as ex:
+            futs = [ex.submit(_work, i, s, names[i]) for i, s in enumerate(srcs)]
+            sources_out = [f.result() for f in futs]
+
+    any_ok = False
+    total_all = 0
+    for so in sources_out:
+        if so.get("ok"):
+            any_ok = True
+            total_all += int(so.get("total") or 0)
     if not any_ok:
         msg = sources_out[0]["msg"] if sources_out else "抓取失败"
-        resp = jsonify({"ok": False, "msg": msg, "sources": sources_out, "fetched_at": now})
-    else:
-        resp = jsonify({
-            "ok": True,
-            "total": total_all,
-            "sources": sources_out,
-            "fetched_at": now,
-        })
-    # RSS 预览每分钟都变，禁止浏览器/代理缓存，避免刷新后还是旧建议名
-    resp.headers["Cache-Control"] = "no-store, max-age=0"
-    return resp
+        return {"ok": False, "msg": msg, "sources": sources_out, "fetched_at": now}
+    return {
+        "ok": True,
+        "total": total_all,
+        "sources": sources_out,
+        "fetched_at": now,
+    }
 
 
 POSTER_CACHE_DIR = os.path.join(DATA_DIR, "poster_cache")
