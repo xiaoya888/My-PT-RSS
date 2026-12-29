@@ -3911,7 +3911,9 @@ const PV_ICO_FILTER = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor
 const PV_ICO_ERR = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 2.8 19h18.4L12 3Z"/><path d="M12 9.5v4.5"/><path d="M12 17h.01"/></svg>';
 
 function pvIsOk(it){
-  return !!(it && it.match && it.match_on !== false && it.pass && !it.done);
+  // 已订阅且通过过滤的都算「可下载」：已下载过的也保留在这里（带「已下载」标记），
+  // 方便在预览里搜到它、核对订阅命中情况，不再因为下过就凭空消失。
+  return !!(it && it.match && it.match_on !== false && it.pass);
 }
 function pvTone(it){
   if(it.done) return 'muted';
@@ -3931,11 +3933,12 @@ function pvMatchesFilter(it){
   if(!it) return false;
   switch(PV_FILTER){
     case 'ok': return pvIsOk(it);
-    // 已下载的条目归到「已下载」页签，不再混在全部 / 未订阅里
-    case 'unmatched': return !it.match && !it.done;
-    case 'filtered': return !!it.match && it.match_on !== false && !it.pass && !it.done;
+    // 「全部」和「未订阅」不再隐藏已下载条目，只是给它们打上「已下载」标记；
+    // 想只看已下载的去「已下载」页签。
+    case 'unmatched': return !it.match;
+    case 'filtered': return !!it.match && it.match_on !== false && !it.pass;
     case 'done': return !!it.done;
-    default: return !it.done;
+    default: return true;
   }
 }
 function pvMatchesQuery(it){
@@ -4091,14 +4094,15 @@ function pvShowEmpty(kind, title, desc){
   if(cb) cb.style.display = kind === 'filter' ? '' : 'none';
 }
 function pvCounts(){
-  // 「全部」只统计未下载的条目；已下载的单独计数，放进「已下载」页签查看
+  // 各页签相互独立：全部 = RSS 原始条数；可下载 / 未订阅 / 已过滤 / 已下载 各自计数，
+  // 已下载条目也会同时出现在「全部」「可下载」里（带已下载标记）。
   const c = {all: 0, ok: 0, unmatched: 0, filtered: 0, done: 0};
   PV_ITEMS.forEach(it=>{
-    if(it.done){ c.done++; return; }
     c.all++;
     if(pvIsOk(it)) c.ok++;
     if(!it.match) c.unmatched++;
     if(it.match && it.match_on !== false && !it.pass) c.filtered++;
+    if(it.done) c.done++;
   });
   return c;
 }

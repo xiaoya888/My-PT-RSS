@@ -3828,14 +3828,23 @@ def fetch_all_rss_items(cfg, sources=None):
 
 _RSS_SESSION_LOCK = threading.Lock()
 _RSS_SESSIONS = {}
+_RSS_SESSION_LAST = {}
+_RSS_IDLE_RESET = 15  # 秒：连接池空闲超过这个时间就换新会话，避免复用站点已静默关闭的半开连接
 
 
-def _rss_session(cfg):
-    """RSS 抓取复用连接（keep-alive）：省掉每次刷新对每个源的 DNS+TCP+TLS 握手。"""
+def _rss_session(cfg, fresh=False):
+    """RSS 抓取复用连接（keep-alive）：省掉每次刷新对每个源的 DNS+TCP+TLS 握手。
+
+    但 PT 站会静默关掉空闲的长连接，继续复用就会卡到读超时（表现为整次预览
+    「抓取失败: Read timed out」）。所以空闲超过 _RSS_IDLE_RESET 秒、或调用方
+    显式 fresh=True 时换一个新会话；旧会话不主动 close，避免影响正在用它的线程。
+    """
     key = net_proxy(cfg or {}) if cfg is not None else ""
+    now = time.time()
     with _RSS_SESSION_LOCK:
         s = _RSS_SESSIONS.get(key)
-        if s is None:
+        last = float(_RSS_SESSION_LAST.get(key) or 0)
+        if s is None or fresh or (now - last) > _RSS_IDLE_RESET:
             s = net_session(cfg) if cfg is not None else requests.Session()
             try:
                 a = s.get_adapter("https://")
@@ -3844,6 +3853,7 @@ def _rss_session(cfg):
             except Exception:
                 pass
             _RSS_SESSIONS[key] = s
+        _RSS_SESSION_LAST[key] = now
         return s
 
 
@@ -3861,24 +3871,34 @@ def fetch_rss(url, cfg=None, timeout=25):
         "Accept": "application/rss+xml, application/xml, text/xml, */*",
     }
     # 总超时：按块读取并检查截止时间，避免某个源慢慢吐数据时把整次预览拖到几分钟。
-    deadline = time.time() + max(3, int(timeout))
-    r = _rss_session(cfg).get(
-        url, headers=headers, timeout=(5, 10), stream=True
-    )
-    try:
-        r.raise_for_status()
-        chunks = []
-        for chunk in r.iter_content(65536):
-            if chunk:
-                chunks.append(chunk)
-            if time.time() > deadline:
-                raise requests.exceptions.Timeout(f"下载超时（>{timeout}s）")
-        body = b"".join(chunks)
-    finally:
+    # 第一次若超时/断连（多半是复用了站点已关掉的旧长连接），换新会话立刻重试一次。
+    max_total = max(3, int(timeout))
+    read_to = min(10, max(4, max_total - 4))
+    body = None
+    for attempt in range(2):
+        deadline = time.time() + max_total
         try:
-            r.close()
-        except Exception:
-            pass
+            r = _rss_session(cfg, fresh=(attempt > 0)).get(
+                url, headers=headers, timeout=(5, read_to), stream=True
+            )
+            try:
+                r.raise_for_status()
+                chunks = []
+                for chunk in r.iter_content(65536):
+                    if chunk:
+                        chunks.append(chunk)
+                    if time.time() > deadline:
+                        raise requests.exceptions.Timeout(f"下载超时（>{timeout}s）")
+                body = b"".join(chunks)
+            finally:
+                try:
+                    r.close()
+                except Exception:
+                    pass
+            break
+        except (requests.exceptions.Timeout, requests.exceptions.ConnectionError):
+            if attempt >= 1:
+                raise
     # 把 RSS 地址错填成种子直链（/api/rss/dlv2?... 或 .torrent）时给出明确提示
     head0 = body[:260].lstrip()
     if head0.startswith(b"d") and b"4:info" in body[:4096]:
