@@ -1389,13 +1389,11 @@
     .pv-detail-row{flex-direction:column; gap:2px}
   }
   @media(max-width:560px){
-    /* 仅把建议徽标这一行整体缩小一点，其它界面不变；始终单行、内容不截断不换行 */
-    .pv-suggest-chip{gap:4px; padding:2px 3px 2px 8px; font-size:11px}
-    .pv-suggest-list{gap:6px}
+    /* 只把「动漫 / 动漫电影 / 合集区间」这个类型小标缩小并禁止换行，
+       片名、条数、按钮和其余界面保持正常大小 */
+    .pv-suggest-chip{gap:5px; padding:3px 4px 3px 10px}
     .pv-suggest-name{max-width:none}
     .pv-suggest-kind{font-size:9px; padding:0 4px}
-    .pv-suggest-cnt{font-size:9.5px; padding:0 4px}
-    .pv-suggest-add{height:20px; padding:0 7px; font-size:10.5px}
   }
 
   /* ===== 侧边栏（对齐 ani-rss：与顶栏同一块磨砂导航表面 + 主色浅底激活态） ===== */
