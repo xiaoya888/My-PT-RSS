@@ -8704,13 +8704,16 @@ def api_home():
     except Exception:
         pass
 
+    # 下载完的电影（movie_done）只用于去重，不计入订阅数，也不出现在列表/今日卡片里
+    subs_visible = [s for s in subs if not s.get("movie_done")]
+    cards = [c for c in cards if not c.get("movie_done")]
     today_cards = [c for c in cards if c["title"] in today_titles]
 
     return jsonify({
         "ok": True,
         "stats": {
-            "subs": len(subs),
-            "enabled": len([s for s in subs if s.get("enable", True)]),
+            "subs": len(subs_visible),
+            "enabled": len([s for s in subs_visible if s.get("enable", True)]),
             "downloading": downloading,
             "seeding": seeding,
         },
@@ -8729,7 +8732,7 @@ def api_status():
         "running": _running,
         "run_seq": _run_seq,
         "log": _legacy_log_lines(80),
-        "subs_count": len([s for s in (cfg.get("subscriptions") or []) if s.get("enable", True)]),
+        "subs_count": len([s for s in (cfg.get("subscriptions") or []) if s.get("enable", True) and not s.get("movie_done")]),
         "history": recent_history(50),
         "now": time.time(),
     }
