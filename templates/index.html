@@ -1648,7 +1648,6 @@
       <button data-f="on" class="active">已启用</button>
       <button data-f="off">未启用</button>
       <button data-f="done">已完结</button>
-      <button data-f="dl">已下载</button>
     </div>
     <div class="sub-grid" id="subList"><p class="muted">加载中…</p></div>
   </div>
@@ -3248,14 +3247,14 @@ function subInfo(s){
 }
 
 function renderSubs(){
-  const subs = (CONFIG && CONFIG.subscriptions) || [];
+  // 下载完的电影（movie_done）只用于去重，不再在订阅列表里显示
+  const subs = ((CONFIG && CONFIG.subscriptions) || []).filter(s=>!s.movie_done);
   const box = document.getElementById('subList');
   const cnt = document.getElementById('subCount');
   const en = subs.filter(s=>s.enable!==false).length;
   const doneN = subs.filter(s=>!!s.completed_at).length;
-  const dlN = subs.filter(s=>!!s.movie_done && !s.completed_at).length;
   if(cnt) cnt.textContent = subs.length
-    ? `共 ${subs.length} 个订阅 · ${en} 个已启用` + (doneN ? ` · ${doneN} 部已完结` : '') + (dlN ? ` · ${dlN} 部已下载` : '')
+    ? `共 ${subs.length} 个订阅 · ${en} 个已启用` + (doneN ? ` · ${doneN} 部已完结` : '')
     : '还没有订阅';
   if(!box) return;
 
@@ -3272,9 +3271,7 @@ function renderSubs(){
   const rows = subs.map((s,i)=>({s,i})).filter(({s})=>{
     if(SUB_FILTER === 'on'   && s.enable === false) return false;
     if(SUB_FILTER === 'done' && !s.completed_at) return false;
-    // 已下载过的电影（movie_done）单独归到「已下载」，不算用户手动关掉的「未启用」
     if(SUB_FILTER === 'off'  && (s.enable !== false || s.completed_at || s.movie_done)) return false;
-    if(SUB_FILTER === 'dl'   && !s.movie_done) return false;
     if(q && !String(s.title||'').toLowerCase().includes(q)) return false;
     return true;
   });
@@ -4207,9 +4204,10 @@ function renderPvSuggestions(){
       kinds.push(`<span class="pv-suggest-kind" title="类型：${esc(gcat)}">${esc(gcat)}</span>`);
     }
     if(g.is_pack){
-      let pk = g.season ? ('第 ' + esc(String(g.season)) + ' 季 合集') : '合集';
+      let pk = g.season ? ('第 ' + esc(String(g.season)) + ' 季') : '';
       const hasRange = g.pack_start != null && g.pack_end != null;
-      if(hasRange) pk += ' · 第 ' + esc(String(g.pack_start)) + '-' + esc(String(g.pack_end)) + ' 集';
+      if(hasRange) pk += (pk ? ' · ' : '') + '第 ' + esc(String(g.pack_start)) + '-' + esc(String(g.pack_end)) + ' 集 合集';
+      else pk += (pk ? ' ' : '') + '合集';
       const tip = hasRange
         ? '整季合集（Season Pack）：对应 TMDB 第 ' + esc(String(g.season || 1)) + ' 季第 ' + esc(String(g.pack_start)) + '-' + esc(String(g.pack_end)) + ' 集'
           + (Number(g.pack_offset) > 0 ? '（年番跨季折算）' : '')
@@ -4256,10 +4254,11 @@ function pvCardHtml(it, idx){
   }
   const epTxt = pvSortText(it);
   if(it.is_pack){
-    chips.push(`<span class="pv-chip is-ep" title="整季合集（Season Pack）：下载整个种子后自动逐集改名并整理到 Season 目录">合集</span>`);
-    if(it.pack_start != null && it.pack_end != null){
-      chips.push(`<span class="pv-chip is-ep" title="整季合集对应的集号区间（年番跨季时自动后移）">第 ${esc(String(it.pack_start))}-${esc(String(it.pack_end))} 集</span>`);
-    }
+    const hasRange = it.pack_start != null && it.pack_end != null;
+    let pk = it.season ? ('第 ' + esc(String(it.season)) + ' 季') : '';
+    if(hasRange) pk += (pk ? ' · ' : '') + '第 ' + esc(String(it.pack_start)) + '-' + esc(String(it.pack_end)) + ' 集 合集';
+    else pk += (pk ? ' ' : '') + '合集';
+    chips.push(`<span class="pv-chip is-ep" title="整季合集（Season Pack）：下载整个种子后自动逐集改名并整理到 Season 目录${hasRange ? '；区间为对应实际集号' : ''}">${pk}</span>`);
   }
   if(epTxt) chips.push(`<span class="pv-chip is-ep">${esc(epTxt)}</span>`);
   if(it.seeders) chips.push(`<span class="pv-chip"><span class="pv-chip-k">做种</span>${esc(String(it.seeders))}</span>`);
