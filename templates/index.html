@@ -1648,6 +1648,7 @@
       <button data-f="on" class="active">已启用</button>
       <button data-f="off">未启用</button>
       <button data-f="done">已完结</button>
+      <button data-f="dl">已下载</button>
     </div>
     <div class="sub-grid" id="subList"><p class="muted">加载中…</p></div>
   </div>
@@ -3252,8 +3253,9 @@ function renderSubs(){
   const cnt = document.getElementById('subCount');
   const en = subs.filter(s=>s.enable!==false).length;
   const doneN = subs.filter(s=>!!s.completed_at).length;
+  const dlN = subs.filter(s=>!!s.movie_done && !s.completed_at).length;
   if(cnt) cnt.textContent = subs.length
-    ? `共 ${subs.length} 个订阅 · ${en} 个已启用` + (doneN ? ` · ${doneN} 部已完结` : '')
+    ? `共 ${subs.length} 个订阅 · ${en} 个已启用` + (doneN ? ` · ${doneN} 部已完结` : '') + (dlN ? ` · ${dlN} 部已下载` : '')
     : '还没有订阅';
   if(!box) return;
 
@@ -3270,7 +3272,9 @@ function renderSubs(){
   const rows = subs.map((s,i)=>({s,i})).filter(({s})=>{
     if(SUB_FILTER === 'on'   && s.enable === false) return false;
     if(SUB_FILTER === 'done' && !s.completed_at) return false;
-    if(SUB_FILTER === 'off'  && (s.enable !== false || s.completed_at)) return false;
+    // 已下载过的电影（movie_done）单独归到「已下载」，不算用户手动关掉的「未启用」
+    if(SUB_FILTER === 'off'  && (s.enable !== false || s.completed_at || s.movie_done)) return false;
+    if(SUB_FILTER === 'dl'   && !s.movie_done) return false;
     if(q && !String(s.title||'').toLowerCase().includes(q)) return false;
     return true;
   });
