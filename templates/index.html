@@ -3217,7 +3217,8 @@ function saveHomeCardsCache(subs){
       year: c.year, tmdb_kind: c.tmdb_kind, tmdb_name: c.tmdb_name,
       enable: c.enable, completed_at: c.completed_at, is_pack: c.is_pack,
       pack_total: c.pack_total, is_movie: c.is_movie, auto_ended: c.auto_ended,
-      final_episode: c.final_episode, current_episode: c.current_episode, season: c.season
+      final_episode: c.final_episode, current_episode: c.current_episode, season: c.season,
+      movie_done: !!c.movie_done
     }));
     localStorage.setItem(HOME_CARDS_KEY, JSON.stringify(slim));
   }catch(e){}
@@ -3288,7 +3289,7 @@ function renderSubs(){
     return [s.title, s.enable !== false, !!s.completed_at, !!s.is_movie,
             !!s.is_pack, s.pack_total || 0, s.season,
             s.current_episode || 0, info.poster || '', info.vote || 0,
-            !!s.auto_ended, s.final_episode || 0, s.rss_source || ''];
+            !!s.auto_ended, s.final_episode || 0, s.rss_source || '', !!s.movie_done];
   })]);
   if(box.dataset.subSig === sig && box.children.length) return;
   box.dataset.subSig = sig;
@@ -3298,7 +3299,7 @@ function renderSubs(){
     const img = info.poster ? posterUrl(info.poster) : '';
     const cur = s.current_episode || 0;
     const isDone = !!s.completed_at;
-    const doneMovie = !!(s.is_movie && isDone);
+    const doneMovie = !!(s.is_movie && (s.movie_done || isDone));
     const autoEnded = !!(isDone && !s.is_movie && s.auto_ended && !s.is_pack);
     const donePack = !!(!s.is_movie && isDone && !autoEnded);
     const isPack = !!s.is_pack || donePack;
@@ -3317,7 +3318,7 @@ function renderSubs(){
       meta = [season, cur ? ('E' + cur) : '未开始'].filter(Boolean).join(' · ');
     }
     if(s.rss_source) meta += ' · 仅 ' + s.rss_source;
-    const stateTxt = isDone ? '已完结' : (s.enable===false ? '已停用' : '追更中');
+    const stateTxt = isDone ? '已完结' : (s.movie_done ? '已下载' : (s.enable===false ? '已停用' : '追更中'));
     const initial = String(s.title || '?').slice(0,1) || '?';
     return `<div class="sub-card${s.enable===false?' off':''}" data-i="${i}">
       <div class="sc-poster">
@@ -5577,7 +5578,7 @@ function startPoster(img){
 function homeSubCard(s){
   const img = posterUrl(s.poster);
   const isDone = !!s.completed_at;
-  const doneMovie = !!(s.is_movie && isDone);
+  const doneMovie = !!(s.is_movie && (s.movie_done || isDone));
   const donePack = !!(!s.is_movie && isDone);
   const season = s.season ? ('第 ' + s.season + ' 季') : (s.is_movie ? '剧场版' : '');
   const ep = doneMovie ? '已推送'
@@ -5624,6 +5625,7 @@ async function loadHome(opt){
         s.enable = c.enable;
         s.completed_at = c.completed_at || null;
         s.is_pack = !!c.is_pack;
+        s.movie_done = !!c.movie_done;
         if(c.pack_total) s.pack_total = c.pack_total;
       }
     });
@@ -5642,7 +5644,8 @@ async function loadHome(opt){
     const list = r.today_subs || [];
     const gsig = list.length ? JSON.stringify(list.map(c=>[
       c.title, c.poster || '', c.season, c.current_episode || 0, c.vote || 0,
-      !!c.is_movie, c.enable !== false, c.completed_at || 0, !!c.is_pack, c.pack_total || 0
+      !!c.is_movie, c.enable !== false, c.completed_at || 0, !!c.is_pack, c.pack_total || 0,
+      !!c.movie_done
     ])) : 'empty';
     if(grid.dataset.homeSig === gsig && grid.children.length) return;
     grid.dataset.homeSig = gsig;

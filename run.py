@@ -8,7 +8,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from server import (
     app, load_config, ensure_data_dir, scheduler_loop, finish_monitor_loop,
     log, PORT, backfill_series_episode, reconcile_pack_completions,
-    build_rss_sources, sync_tmdb_completed_subs,
+    repair_sub_done_flags, build_rss_sources, sync_tmdb_completed_subs,
 )
 import threading
 
@@ -34,6 +34,13 @@ if __name__ == "__main__":
             log("历史记录无需回填", "DEBUG", "启动")
     except Exception as e:
         log(f"回填历史记录失败: {e}", "WARN", "启动")
+    # 修正历史误标：电影下载完 / 连载中作品的合集下完不应算「已完结」
+    try:
+        fixed = repair_sub_done_flags()
+        if fixed:
+            log("已修正订阅状态：" + "、".join(fixed), "INFO", "启动")
+    except Exception as e:
+        log(f"修正订阅状态失败: {e}", "WARN", "启动")
     # 老版本合集下完只重命名、没把订阅标为已完结，启动时补标一次
     try:
         reconcile_pack_completions()

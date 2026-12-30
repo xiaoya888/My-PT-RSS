@@ -1599,7 +1599,8 @@ def process_batch_renames(cfg=None, qb=None):
             # 否则订阅页会一直停在「追更中 / 未开始」。
             try:
                 _mark_pack_sub_completed(
-                    row.get("sub_title"), row.get("season"), note=note)
+                    row.get("sub_title"), row.get("season"), note=note,
+                    ep_offset=row.get("ep_offset") or 0)
             except Exception as e:
                 log(f"标记合集订阅完成失败: {e}", "WARN", "订阅")
         except Exception as e:
@@ -5373,7 +5374,12 @@ def run_once(force=False):
 
 
 def mark_movie_completed(sub_title):
-    """电影 / 剧场版推送成功后自动停用订阅，避免每轮重复扫描。"""
+    """电影 / 剧场版推送成功后自动停用订阅，避免每轮重复扫描。
+
+    注意：这里只是「已下载」，不是作品「已完结」：
+    不写 completed_at，否则电影订阅会被归进订阅页的「已完结」页签，
+    看起来像是一部剧完结了。改用 movie_done 记一下，界面显示「已下载 / 已停用」。
+    """
     try:
         cfg = load_config()
         changed = False
@@ -5381,7 +5387,10 @@ def mark_movie_completed(sub_title):
             if s.get("title") != sub_title or not s.get("is_movie"):
                 continue
             s["enable"] = False
-            s["completed_at"] = int(time.time())
+            s.pop("completed_at", None)
+            s.pop("auto_ended", None)
+            s.pop("final_episode", None)
+            s["movie_done"] = int(time.time())
             changed = True
         if changed:
             save_config(cfg)
@@ -5667,18 +5676,19 @@ def _preserve_progress(old_subs, incoming):
                 s.pop("offset", None)
             for k in ("tmdb_id", "custom_path", "custom_rename_template", "is_movie",
                       "tags", "completed_at", "is_pack", "pack_total", "rss_source",
-                      "auto_ended", "final_episode", "ended_ignored"):
+                      "auto_ended", "final_episode", "ended_ignored", "movie_done"):
                 if k not in s and k in prev:
                     s[k] = prev[k]
             if not season_changed:
                 for k in ("offset", "season_offset"):
                     if k not in s and prev.get(k) is not None:
                         s[k] = prev.get(k)
-        # 用户在弹窗里手动重新启用订阅：清掉自动完结标记，并记住用户不想自动完结
+        # 用户在弹窗里手动重新启用订阅：清掉自动完结 / 已下载标记，并记住用户不想自动完结
         if s.get("enable") is not False and not s.get("completed_at"):
             was_done = bool(prev and prev.get("completed_at"))
             s.pop("auto_ended", None)
             s.pop("final_episode", None)
+            s.pop("movie_done", None)
             if was_done:
                 s["ended_ignored"] = True
     return incoming
@@ -6051,8 +6061,81 @@ def _sub_season_matches(s, season):
     return not (rs and ss and rs != ss)
 
 
-def _mark_pack_sub_completed(sub_title, season=None, total=None, note=""):
-    """整季合集下完并重命名完成后，把对应订阅标为已完结并自动停用。
+def _tmdb_series_ended(cfg, sub):
+    """TMDB 判断订阅对应的剧集是否真的已完结（Ended/Canceled 且不在制作中）。
+
+    返回 True / False；无法判断（TMDB 未配置 / 查不到 / 电影）返回 None。
+    """
+    try:
+        t = (cfg or {}).get("tmdb") or {}
+        if not t.get("enabled", True) or not (t.get("api_key") or "").strip():
+            return None
+        info = None
+        tid = str((sub or {}).get("tmdb_id") or "").strip()
+        if tid:
+            info = tmdb_detail(cfg, tid, "tv")
+        else:
+            title = str((sub or {}).get("title") or "").strip()
+            info = tmdb_lookup(cfg, title, kind="tv")
+            if info and info.get("id") and not info.get("status"):
+                info = tmdb_detail(cfg, info.get("id"), "tv")
+        if not isinstance(info, dict) or not info or info.get("kind") == "movie":
+            return None
+        if info.get("in_production") is True:
+            return False
+        status = str(info.get("status") or "").strip().lower()
+        return status in _TMDB_ENDED_STATUSES
+    except Exception:
+        return None
+
+
+def _pack_done_end_episode(sub_title, season=None, fallback_total=0):
+    """从 batch_rename 记录推算已下合集最后一集的绝对集号（ep_offset + 改名数）。"""
+    try:
+        conn = db_conn()
+        try:
+            rows = [dict(r) for r in conn.execute(
+                "SELECT * FROM batch_rename WHERE done=1 AND sub_title=? ORDER BY ts DESC",
+                (sub_title,)).fetchall()]
+        finally:
+            conn.close()
+    except Exception:
+        rows = []
+    best = 0
+    for row in rows:
+        if not _sub_season_matches({"season": season}, row.get("season")):
+            continue
+        note = str(row.get("note") or "")
+        if "任务不存在" in note or "跳过" in note:
+            continue
+        m = re.search(r"改名\s*(\d+)\s*个", note)
+        cnt = int(m.group(1)) if m else 0
+        if cnt <= 0:
+            try:
+                cnt = int(fallback_total or 0)
+            except Exception:
+                cnt = 0
+        try:
+            off = int(row.get("ep_offset") or 0)
+        except Exception:
+            off = 0
+        if cnt > 0:
+            best = max(best, off + cnt)
+    if not best:
+        try:
+            best = int(fallback_total or 0)
+        except Exception:
+            best = 0
+    return best
+
+
+def _mark_pack_sub_completed(sub_title, season=None, total=None, note="", ep_offset=0):
+    """整季合集下完并重命名完成后处理对应订阅。
+
+    - TMDB 确认作品已完结：标为「已完结」并停用（这才是真正的完结）；
+    - 作品仍在连载（如年番只下了其中一段 53-104 集）：不能标完结，否则后续新集
+      会因为订阅被停用而不再自动下载。改为把合集订阅转成普通追更订阅，
+      进度推进到合集最后一集，继续等后面的集数。
 
     只匹配非电影订阅；季号两边都有时必须一致，避免把同名的其它季误标完成。
     返回是否真的改了配置。
@@ -6072,15 +6155,55 @@ def _mark_pack_sub_completed(sub_title, season=None, total=None, note=""):
                 continue
             if s.get("completed_at") and s.get("enable") is False and s.get("is_pack") is True:
                 continue
-            s["completed_at"] = s.get("completed_at") or int(time.time())
-            s["enable"] = False
-            s["is_pack"] = True
             try:
                 pt = int(total) if total not in (None, "") else 0
             except Exception:
                 pt = 0
+            if pt <= 0:
+                try:
+                    pt = int(s.get("pack_total") or 0)
+                except Exception:
+                    pt = 0
+            try:
+                off = int(ep_offset or 0)
+            except Exception:
+                off = 0
+            pack_end = (off + pt) if pt > 0 else None
+            ended = _tmdb_series_ended(cfg, s)
+            if ended is not True:
+                # 还在连载 / 无法确认完结：不标完结，转为继续追更
+                if s.get("enable") is False and not s.get("completed_at"):
+                    continue  # 用户手动停用的不动
+                here = False
+                if s.get("is_pack"):
+                    s.pop("is_pack", None)
+                    s.pop("pack_total", None)
+                    here = True
+                if season not in (None, "") and not _season_int(s.get("season")):
+                    s["season"] = season
+                    here = True
+                if pack_end and int(s.get("current_episode") or 0) < pack_end:
+                    s["current_episode"] = pack_end
+                    here = True
+                if s.get("enable") is False:
+                    s["enable"] = True
+                    here = True
+                if here:
+                    changed = True
+                    log(f"合集下载完成，但「{s.get('title')}」仍在连载，订阅转为继续追更"
+                        + (f"（已到第 {pack_end} 集）" if pack_end else ""), "INFO", "订阅")
+                continue
+            s["completed_at"] = s.get("completed_at") or int(time.time())
+            s["enable"] = False
+            s["is_pack"] = True
             if pt > 0 and not s.get("pack_total"):
                 s["pack_total"] = pt
+            if pack_end:
+                s["final_episode"] = pack_end
+                try:
+                    s["current_episode"] = max(int(s.get("current_episode") or 0), pack_end)
+                except Exception:
+                    s["current_episode"] = pack_end
             changed = True
             log(f"合集下载完成，订阅已完结{_sub_log_label(s, s.get('pack_total'))}",
                 "INFO", "订阅")
@@ -6090,6 +6213,56 @@ def _mark_pack_sub_completed(sub_title, season=None, total=None, note=""):
     except Exception as e:
         log(f"标记合集订阅完成失败: {e}", "WARN", "订阅")
         return False
+
+
+def repair_sub_done_flags(cfg=None):
+    """修正历史误标的订阅状态（启动时跑一次）。
+
+    - 电影下载完写成了 completed_at → 改成 movie_done，不该出现在「已完结」；
+    - 连载中作品的合集下完写成了 completed_at → 恢复追更（清掉完结标记与合集标记、
+      进度推进到合集最后一集），继续自动下载后面的新集。
+    """
+    if cfg is None:
+        cfg = load_config()
+    fixed = []
+    changed = False
+    for s in (cfg.get("subscriptions") or []):
+        if not isinstance(s, dict):
+            continue
+        title = str(s.get("title") or "").strip()
+        if s.get("is_movie") and s.get("completed_at"):
+            s.pop("completed_at", None)
+            s.pop("auto_ended", None)
+            s.pop("final_episode", None)
+            s["enable"] = False
+            s["movie_done"] = int(s.get("movie_done") or time.time())
+            changed = True
+            fixed.append(title or "电影")
+            log(f"电影订阅「{title}」状态修正：已下载不算作品完结", "INFO", "订阅")
+            continue
+        if s.get("completed_at") and s.get("is_pack") and not s.get("auto_ended"):
+            if _tmdb_series_ended(cfg, s) is True:
+                continue  # 作品确实完结的合集，保持已完结
+            try:
+                pt = int(s.get("pack_total") or 0)
+            except Exception:
+                pt = 0
+            pack_end = _pack_done_end_episode(title, s.get("season"), pt)
+            s.pop("completed_at", None)
+            s.pop("auto_ended", None)
+            s.pop("final_episode", None)
+            s.pop("is_pack", None)
+            s.pop("pack_total", None)
+            s["enable"] = True
+            if pack_end and int(s.get("current_episode") or 0) < pack_end:
+                s["current_episode"] = pack_end
+            changed = True
+            fixed.append(title or "合集")
+            log(f"合集订阅「{title}」状态修正：作品仍在连载，恢复追更"
+                + (f"（已到第 {pack_end} 集）" if pack_end else ""), "INFO", "订阅")
+    if changed:
+        save_config(cfg)
+    return fixed
 
 
 def reconcile_pack_completions():
@@ -6123,7 +6296,8 @@ def reconcile_pack_completions():
                 total = int(m.group(1)) or None
             except Exception:
                 total = None
-        if _mark_pack_sub_completed(sub_title, row.get("season"), total=total):
+        if _mark_pack_sub_completed(sub_title, row.get("season"), total=total,
+                                    ep_offset=row.get("ep_offset") or 0):
             marked += 1
     return marked
 
@@ -8509,6 +8683,7 @@ def api_home():
             "pack_total": s.get("pack_total"),
             "tmdb_kind": info.get("kind") or ("movie" if s.get("is_movie") else "tv"),
             "completed_at": s.get("completed_at") or 0,
+            "movie_done": bool(s.get("movie_done")),
             "auto_ended": bool(s.get("auto_ended")),
             "final_episode": s.get("final_episode") or 0,
             "tmdb_status": info.get("status") or "",
