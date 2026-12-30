@@ -3920,6 +3920,7 @@ function pvIsOk(it){
 function pvTone(it){
   if(it.done) return 'muted';
   if(it.match && it.match_on === false) return 'warning';
+  if(it.source_limited) return 'warning';
   if(!it.match) return 'brand';
   if(it.pass) return 'success';
   return 'warning';
@@ -3928,6 +3929,7 @@ function pvStateText(it){
   if(it.done) return '已下载';
   if(it.match && it.match_on === false) return '订阅已停用';
   if(!it.match) return '未订阅';
+  if(it.source_limited) return '仅从 ' + it.source_limited + ' 源下载';
   if(it.pass) return '可下载';
   return it.why || '被过滤';
 }
@@ -3938,7 +3940,7 @@ function pvMatchesFilter(it){
     // 「全部」和「未订阅」不再隐藏已下载条目，只是给它们打上「已下载」标记；
     // 想只看已下载的去「已下载」页签。
     case 'unmatched': return !it.match;
-    case 'filtered': return !!it.match && it.match_on !== false && !it.pass;
+    case 'filtered': return !!it.match && it.match_on !== false && !it.pass && !it.source_limited;
     case 'done': return !!it.done;
     default: return true;
   }
@@ -4103,7 +4105,7 @@ function pvCounts(){
     c.all++;
     if(pvIsOk(it)) c.ok++;
     if(!it.match) c.unmatched++;
-    if(it.match && it.match_on !== false && !it.pass) c.filtered++;
+    if(it.match && it.match_on !== false && !it.pass && !it.source_limited) c.filtered++;
     if(it.done) c.done++;
   });
   return c;

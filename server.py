@@ -8153,6 +8153,7 @@ def _preview_source_payload(cfg, items, dedupe=None, shared=None):
         # 优先命中已启用的订阅；都没命中再看是不是命中了已停用的订阅
         hit = hit_idx = None
         hit_on = True
+        src_limited = ""
         for i, s in enumerate(subs):
             if s.get("enable", True) and match_sub(it, s):
                 hit, hit_idx = s, i
@@ -8162,8 +8163,29 @@ def _preview_source_payload(cfg, items, dedupe=None, shared=None):
                 if match_sub(it, s):
                     hit, hit_idx, hit_on = s, i, False
                     break
+        # 命中了订阅，但该订阅限定了只从别的 RSS 源下载（例如订阅是在 M-Team 预览里点的，
+        # 自动带上 rss_source=M-Team）。这种条目不会自动下载，也不该在别的源里当成「未订阅」
+        # 再推荐订阅一次，标明「仅从 X 源下载」即可。
+        if hit is None:
+            for want_on in (True, False):
+                for i, s in enumerate(subs):
+                    if not s.get("rss_source"):
+                        continue
+                    if bool(s.get("enable", True)) != want_on:
+                        continue
+                    probe = dict(it)
+                    probe["_source"] = s.get("rss_source")
+                    if match_sub(probe, s):
+                        hit, hit_idx, hit_on = s, i, want_on
+                        src_limited = str(s.get("rss_source") or "")
+                        break
+                if hit is not None:
+                    break
 
         passed, why = pass_filter(it, flt)
+        if hit is not None and src_limited:
+            passed = False
+            why = f"订阅仅从 {src_limited} 源下载，当前来源 {it.get('_source') or ''} 不参与"
         guess = suggest_sub_title(it["title"])
         # 预览解析也带上命中的订阅：这样 season / offset / season_offset
         # 才能生效（例如发布组用 S01E189 绝对集号时也能显示成第4季第24集）。
@@ -8307,6 +8329,7 @@ def _preview_source_payload(cfg, items, dedupe=None, shared=None):
             "match": hit.get("title") if hit else "",
             "match_idx": hit_idx if hit is not None else -1,
             "match_on": hit_on if hit is not None else False,
+            "source_limited": src_limited,
             "pass": passed,
             "why": why,
             "done": done,
