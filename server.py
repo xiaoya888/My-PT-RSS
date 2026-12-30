@@ -2146,6 +2146,55 @@ _NOISE = re.compile(
 )
 
 
+# 合集标题里的集号区间：S06E125-E152 / E125-E152 / 第125-152集。
+# 有些组把整包合集也写成 SxxEaa-Ebb 的形式，不能当成单集 S06E125。
+_RE_RANGE_SE = re.compile(
+    r"(?<![A-Za-z0-9])S0?(\d{1,2})[\s._-]*E0?(\d{1,4})\s*[-~～—–至到]\s*"
+    r"(?:S0?\d{1,2}[\s._-]*)?E?0?(\d{1,4})(?![0-9pPiI])", re.I)
+_RE_RANGE_EN = re.compile(
+    r"(?<![A-Za-z0-9])(?:E|EP)0?(\d{1,4})\s*[-~～—–至到]\s*"
+    r"(?:E|EP)?0?(\d{1,4})(?![0-9pPiI])", re.I)
+_RE_RANGE_CN = re.compile(
+    r"第\s*0*(\d{1,4})\s*[-~～—–至到]\s*0*(\d{1,4})\s*[集话話]")
+_RE_RANGE_ABS_CN = re.compile(
+    r"总\s*第\s*0*(\d{1,4})\s*[-~～—–至到]\s*0*(\d{1,4})\s*[集话話]")
+
+
+def _title_ep_range(title):
+    """识别标题里明确写出的「一包多集」区间。
+
+    返回 {"season": 季号|None, "start": a, "end": b, "cut": 匹配位置,
+          "abs": 是否标明「总第a-b集」}；不是区间返回 None。
+    例：S06E125-E152 → season=6, 125..152；E01-E12 → season=None, 1..12；
+        「第125-152集」→ season=None, 125..152。
+    """
+    t = str(title or "")
+    if not t:
+        return None
+    m = _RE_RANGE_SE.search(t)
+    if m:
+        a, b = int(m.group(2)), int(m.group(3))
+        if 0 < a < b:
+            abs_m = _RE_RANGE_ABS_CN.search(t)
+            return {"season": int(m.group(1)), "start": a, "end": b,
+                    "cut": m.start(), "abs": bool(abs_m)}
+    m = _RE_RANGE_EN.search(t)
+    if m:
+        a, b = int(m.group(1)), int(m.group(2))
+        if 0 < a < b:
+            abs_m = _RE_RANGE_ABS_CN.search(t)
+            return {"season": None, "start": a, "end": b,
+                    "cut": m.start(), "abs": bool(abs_m)}
+    m = _RE_RANGE_CN.search(t)
+    if m:
+        a, b = int(m.group(1)), int(m.group(2))
+        if 0 < a < b:
+            abs_m = _RE_RANGE_ABS_CN.search(t)
+            return {"season": None, "start": a, "end": b,
+                    "cut": m.start(), "abs": bool(abs_m)}
+    return None
+
+
 def detect_season_pack(title):
     """识别整季合集（Season Pack）标题，返回 {"season": n, "total": m|None}，否则 None。
 
@@ -2159,6 +2208,11 @@ def detect_season_pack(title):
     t = str(title or "")
     if not t:
         return None
+    rng = _title_ep_range(t)
+    if rng:
+        season = rng.get("season") or detect_season(t)
+        return {"season": season, "total": int(rng["end"]) - int(rng["start"]) + 1,
+                "start": rng["start"], "end": rng["end"], "abs": rng.get("abs")}
     if _RE_SE.search(t) or _RE_CN.search(t) or _RE_EP.search(t):
         return None
     total = None
@@ -2193,6 +2247,9 @@ def _pack_title_episode_range(title):
     解析不到就返回空，由 TMDB 季集数兜底。
     """
     t = str(title or "")
+    rng = _title_ep_range(t)
+    if rng:
+        return rng["start"], rng["end"]
     m = re.search(r"第\s*0*(\d{1,4})\s*[-~—–至到]\s*0*(\d{1,4})\s*[集话話]", t)
     if m:
         try:
@@ -2258,8 +2315,19 @@ def parse_episode(title, sub=None):
             except Exception:
                 pass
 
+    # 1.5) 标题带明确集号区间（S06E125-E152 / E01-E12 / 第125-152集）：
+    #      这是合集不是单集，episode 留空交给合集流程处理。
+    rng = _title_ep_range(title)
+    if episode is None and rng:
+        season = rng.get("season") or detect_season(title)
+        cut_at = rng.get("cut")
+        episode = None
+        rng_done = True
+    else:
+        rng_done = False
+
     # 2) SxxExx 标准格式
-    if episode is None:
+    if episode is None and not rng_done:
         m = _RE_SE.search(title)
         if m:
             season = int(m.group(1))
@@ -2267,7 +2335,7 @@ def parse_episode(title, sub=None):
             cut_at = m.start()
 
     # 3) 第N集 / EP N
-    if episode is None:
+    if episode is None and not rng_done:
         m = _RE_CN.search(title) or _RE_EP.search(title)
         if m:
             episode = int(m.group(1))
@@ -5137,13 +5205,23 @@ def run_once(force=False):
                         cur_tmdb, p_sn,
                         (cur_tmdb or {}).get("name") or sub_title,
                         item["title"], (pack or {}).get("total"))
-                    if _off:
+                    if _off or _ns != p_sn:
                         src_season = int(p_sn)
-                        ep_offset = int(_off)
+                        ep_offset = int(_off or 0)
                         season = _ns
                         tpl_season = _ns
             except Exception as e:
                 log(f"合集季集折算失败（{item['title'][:40]}）: {e}", "WARN", "订阅")
+        pack_end_num = None
+        if is_pack:
+            try:
+                _ra, _rb = _pack_title_episode_range(item["title"])
+                if _rb:
+                    pack_end_num = int(_rb) + int(ep_offset or 0)
+                elif pack and pack.get("total"):
+                    pack_end_num = int(ep_offset or 0) + int(pack.get("total") or 0)
+            except Exception:
+                pack_end_num = None
         pk_season = 0
         pk_key = None
         if is_pack:
@@ -5219,6 +5297,18 @@ def run_once(force=False):
             dup += 1
             dup_detail["qB"] += 1
             continue
+
+        # 合集包整段集号都已在追更进度以内（如已更到 E206，种子是 E125-E152 合集）：
+        # 说明这些集早就下过，不再重复下整包。
+        if is_pack and pack_end_num and hit.get("only_new", True):
+            try:
+                _cur = int(hit.get("current_episode") or 0)
+            except Exception:
+                _cur = 0
+            if _cur and pack_end_num <= _cur:
+                dup += 1
+                dup_detail["进度"] += 1
+                continue
 
         # ---- 追更策略：只在新集数大于进度时才下 ----
         if hit.get("only_new", True) and episode is not None:
@@ -6983,6 +7073,16 @@ def _collection_abs_season_map(info, season, title="", tname="", ep_end=None):
     if total <= _ANNUAL_BATCH_SIZE:
         return season, 0
     hay = f"{title or ''} {tname or ''}"
+    # 标题写明「总第125-152集」这类绝对集号区间：发布组的 S06 只是临时的分季编号，
+    # 以标题总量为准直接归到第 1 季，集号保持标题写的绝对集号（不额外加 52 进位）。
+    m_abs = _RE_RANGE_ABS_CN.search(hay)
+    if m_abs:
+        try:
+            a, b = int(m_abs.group(1)), int(m_abs.group(2))
+            if 1 <= a < b <= total:
+                return 1, 0
+        except Exception:
+            pass
     if not re.search(r"年番", hay) and total < _ANNUAL_BATCH_SIZE * sn:
         return season, 0
     offset = (sn - 1) * _ANNUAL_BATCH_SIZE
@@ -7463,7 +7563,7 @@ def api_manual_parse():
                 full_info = {}
             mapped_s, ep_off = _collection_abs_season_map(
                 full_info, season, title, tname, ep_end)
-            if ep_off > 0:
+            if ep_off > 0 or mapped_s != season:
                 season = mapped_s
                 try:
                     if ep_start not in (None, ""):
@@ -7742,7 +7842,7 @@ def api_manual_add():
                     full_info, season, title, tname, (label_meta or {}).get("episode_end"))
             except Exception:
                 mapped_s, ep_offset = season, 0
-            if ep_offset > 0:
+            if ep_offset > 0 or mapped_s != season:
                 season = mapped_s
                 if label_meta is meta:
                     label_meta = dict(meta)
@@ -8280,15 +8380,15 @@ def _preview_source_payload(cfg, items, dedupe=None, shared=None):
                     _ps, _poff = _collection_abs_season_map(
                         p_info, p_sn, (p_info or {}).get("name") or guess or "",
                         it["title"], p_cnt)
-                    if _poff:
+                    if _poff or _ps != p_sn:
                         season = _ps
-                        pack_offset = int(_poff)
-                        if p_total:
-                            pack_start = pack_offset + 1
-                            pack_end = pack_offset + int(p_total)
-                        elif rng_b:
+                        pack_offset = int(_poff or 0)
+                        if rng_b:
                             pack_start = pack_offset + int(rng_a or 1)
                             pack_end = pack_offset + int(rng_b)
+                        elif p_total:
+                            pack_start = pack_offset + 1
+                            pack_end = pack_offset + int(p_total)
                 if pack_start is None:
                     if rng_b:
                         pack_start = int(rng_a or 1)
@@ -8314,6 +8414,14 @@ def _preview_source_payload(cfg, items, dedupe=None, shared=None):
         done = _preview_is_done(
             it, guess, hit, parsed_series, skey, season, episode,
             is_pack, is_movie, pack, dedupe, pack_offset=pack_offset)
+        # 合集整段已在订阅追更进度以内：这些集早就下过，预览直接标已下载
+        if not done and is_pack and hit is not None and pack_end is not None:
+            try:
+                _cur = int(hit.get("current_episode") or 0)
+                if _cur and int(pack_end) <= _cur:
+                    done = True
+            except Exception:
+                pass
         out.append({
             "title": it["title"],
             "size": it["size_h"],

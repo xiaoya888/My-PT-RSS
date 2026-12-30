@@ -1228,6 +1228,21 @@
     padding:1px 6px; border-radius:999px; background:var(--brand-soft); border:1px solid var(--brand-line)}
   .pv-suggest-kind.is-pack{color:var(--accent); background:var(--accent-soft);
     border-color:rgba(64,158,255,.28); white-space:nowrap}
+  /* 类型小标按分类上不同颜色，一眼区分 动漫 / 动漫电影 / 电影 / 电视剧 等 */
+  .pv-chip.cat-anime, .pv-suggest-kind.cat-anime{color:#60a5fa; background:rgba(59,130,246,.18); border-color:rgba(59,130,246,.4)}
+  .pv-chip.cat-anime-movie, .pv-suggest-kind.cat-anime-movie{color:#c084fc; background:rgba(168,85,247,.18); border-color:rgba(168,85,247,.4)}
+  .pv-chip.cat-movie, .pv-suggest-kind.cat-movie{color:#fbbf24; background:rgba(245,158,11,.18); border-color:rgba(245,158,11,.4)}
+  .pv-chip.cat-tv, .pv-suggest-kind.cat-tv{color:#22d3ee; background:rgba(6,182,212,.18); border-color:rgba(6,182,212,.4)}
+  .pv-chip.cat-variety, .pv-suggest-kind.cat-variety{color:#f472b6; background:rgba(236,72,153,.18); border-color:rgba(236,72,153,.4)}
+  .pv-chip.cat-doc, .pv-suggest-kind.cat-doc{color:#a3e635; background:rgba(132,204,22,.18); border-color:rgba(132,204,22,.4)}
+  .pv-chip.cat-news, .pv-suggest-kind.cat-news{color:#94a3b8; background:rgba(148,163,184,.18); border-color:rgba(148,163,184,.4)}
+  [data-theme="light"] .pv-chip.cat-anime, [data-theme="light"] .pv-suggest-kind.cat-anime{color:#1d4ed8; background:rgba(59,130,246,.10); border-color:rgba(59,130,246,.30)}
+  [data-theme="light"] .pv-chip.cat-anime-movie, [data-theme="light"] .pv-suggest-kind.cat-anime-movie{color:#7c3aed; background:rgba(168,85,247,.10); border-color:rgba(168,85,247,.30)}
+  [data-theme="light"] .pv-chip.cat-movie, [data-theme="light"] .pv-suggest-kind.cat-movie{color:#b45309; background:rgba(245,158,11,.10); border-color:rgba(245,158,11,.30)}
+  [data-theme="light"] .pv-chip.cat-tv, [data-theme="light"] .pv-suggest-kind.cat-tv{color:#0e7490; background:rgba(6,182,212,.10); border-color:rgba(6,182,212,.30)}
+  [data-theme="light"] .pv-chip.cat-variety, [data-theme="light"] .pv-suggest-kind.cat-variety{color:#be185d; background:rgba(236,72,153,.10); border-color:rgba(236,72,153,.30)}
+  [data-theme="light"] .pv-chip.cat-doc, [data-theme="light"] .pv-suggest-kind.cat-doc{color:#4d7c0f; background:rgba(132,204,22,.10); border-color:rgba(132,204,22,.30)}
+  [data-theme="light"] .pv-chip.cat-news, [data-theme="light"] .pv-suggest-kind.cat-news{color:#475569; background:rgba(148,163,184,.10); border-color:rgba(148,163,184,.30)}
   .pv-suggest-add{
     height:24px; padding:0 10px; border-radius:999px; border:none;
     background:var(--brand-soft); color:var(--brand); font-size:11.5px; font-weight:700;
@@ -4193,6 +4208,18 @@ function renderPvSub(){
   if(PV_META.fetched_at) parts.push(`刷新于 ${PV_META.fetched_at}`);
   sub.textContent = prefix + parts.join(' · ');
 }
+function catClass(cat){
+  const s = String(cat || '').trim();
+  if(!s) return '';
+  if(s.indexOf('动漫电影') >= 0) return 'cat-anime-movie';
+  if(s === '动漫' || s === '动画') return 'cat-anime';
+  if(s === '电影') return 'cat-movie';
+  if(s === '电视剧') return 'cat-tv';
+  if(s === '综艺') return 'cat-variety';
+  if(s === '纪录片') return 'cat-doc';
+  if(s === '新闻') return 'cat-news';
+  return '';
+}
 function renderPvSuggestions(){
   const wrap = document.getElementById('pvSuggestWrap');
   if(!wrap) return;
@@ -4208,10 +4235,10 @@ function renderPvSuggestions(){
     const kinds = [];
     if(g.is_movie){
       const gcat = String(g.cat || '电影').trim();
-      kinds.push(`<span class="pv-suggest-kind" title="类型：${esc(gcat)}（按电影 / 剧场版处理，TMDB 查 movie）">${esc(gcat)}</span>`);
+      kinds.push(`<span class="pv-suggest-kind is-cat ${catClass(gcat)}" title="类型：${esc(gcat)}（按电影 / 剧场版处理，TMDB 查 movie）">${esc(gcat)}</span>`);
     } else if(g.cat){
       const gcat = String(g.cat).trim();
-      kinds.push(`<span class="pv-suggest-kind" title="类型：${esc(gcat)}">${esc(gcat)}</span>`);
+      kinds.push(`<span class="pv-suggest-kind is-cat ${catClass(gcat)}" title="类型：${esc(gcat)}">${esc(gcat)}</span>`);
     }
     if(g.is_pack){
       let pk = g.season ? ('第 ' + esc(String(g.season)) + ' 季') : '';
@@ -4258,9 +4285,10 @@ function pvCardHtml(it, idx){
   const chips = [];
   if(it.is_movie){
     const mcat = String(it.cat || '电影').trim();
-    chips.push(`<span class="pv-chip is-movie" title="类型：${esc(mcat)}（剧场版 / 电影：TMDB 按 movie 查询，保存时套用剧场版路径模板）">${esc(mcat)}</span>`);
+    chips.push(`<span class="pv-chip is-movie is-cat ${catClass(mcat)}" title="类型：${esc(mcat)}（剧场版 / 电影：TMDB 按 movie 查询，保存时套用剧场版路径模板）">${esc(mcat)}</span>`);
   } else if(it.cat){
-    chips.push(`<span class="pv-chip" title="类型：${esc(String(it.cat))}">${esc(String(it.cat))}</span>`);
+    const icat = String(it.cat).trim();
+    chips.push(`<span class="pv-chip is-cat ${catClass(icat)}" title="类型：${esc(icat)}">${esc(icat)}</span>`);
   }
   const epTxt = pvSortText(it);
   if(it.is_pack){
@@ -4270,7 +4298,7 @@ function pvCardHtml(it, idx){
     else pk += (pk ? ' ' : '') + '合集';
     chips.push(`<span class="pv-chip is-ep" title="整季合集（Season Pack）：下载整个种子后自动逐集改名并整理到 Season 目录${hasRange ? '；区间为对应实际集号' : ''}">${pk}</span>`);
   }
-  if(epTxt) chips.push(`<span class="pv-chip is-ep">${esc(epTxt)}</span>`);
+  if(epTxt && !it.is_pack) chips.push(`<span class="pv-chip is-ep">${esc(epTxt)}</span>`);
   if(it.seeders) chips.push(`<span class="pv-chip"><span class="pv-chip-k">做种</span>${esc(String(it.seeders))}</span>`);
   if(it.size) chips.push(`<span class="pv-chip pv-size">${esc(it.size)}</span>`);
   if(it.category) chips.push(`<span class="pv-chip">${esc(it.category)}</span>`);
