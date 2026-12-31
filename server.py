@@ -936,6 +936,33 @@ def drop_rename(hash_):
         conn.close()
 
 
+def cancel_auto_rename_for_task(hash_, note="用户手动重命名，跳过自动改名"):
+    """用户手动重命名后，取消该任务还没跑完的自动重命名 / 合集批量重命名队列，
+    避免下载完成后又把用户改好的名字覆盖回去。"""
+    h = str(hash_ or "").strip().lower()
+    if len(h) != 40:
+        return 0
+    n = 0
+    conn = db_conn()
+    try:
+        for tab in ("pending_rename", "batch_rename"):
+            cur = conn.execute(
+                f"UPDATE {tab} SET done=1, note=? "
+                "WHERE lower(COALESCE(hash,''))=? AND COALESCE(done,0)=0",
+                (note, h),
+            )
+            n += cur.rowcount or 0
+        conn.commit()
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+    finally:
+        conn.close()
+    return n
+
+
 # ---------------------------------------------------------------- 合集批量重命名
 
 def queue_batch_rename(hash_, item_title, sub_title, title, tmdb_id="",
@@ -9230,6 +9257,142 @@ def api_torrents():
     return jsonify({"ok": True, "items": items, "now": time.time()})
 
 
+def _qb_is_paused_state(task):
+    st = str((task or {}).get("state") or "").lower()
+    return st.startswith(("paused", "stopped"))
+
+
+def _qb_wait_paused(qb, h, timeout=8):
+    end = time.time() + timeout
+    last = None
+    while time.time() < end:
+        t = qb.torrent(h)
+        if t:
+            last = t
+            if _qb_is_paused_state(t):
+                return t
+        time.sleep(0.35)
+    return last
+
+
+def rename_qb_task_sync(qb, h, task, new_name):
+    """同步重命名 qB 任务：任务显示名 + 磁盘文件名 / 合集根目录。
+
+    正在下载 / 做种的任务会先暂停，改完恢复原状态。
+    返回 (ok, msg, detail)；ok=False 时磁盘和 qB 任务名都保持原样（或仅部分文件已改）。
+    """
+    stem, in_ext = os.path.splitext(new_name)
+    if in_ext and in_ext.lower() in _VIDEO_EXT and stem.strip():
+        task_label = stem.strip()
+    else:
+        task_label = new_name
+
+    was_active = bool(str((task or {}).get("state") or "").strip()) and not _qb_is_paused_state(task)
+    if was_active:
+        ok_s, msg_s = qb.stop(h)
+        if not ok_s:
+            return False, f"暂停任务失败: {msg_s}", {}
+        t_paused = _qb_wait_paused(qb, h, timeout=8)
+        if t_paused is None:
+            return False, "任务已不存在", {}
+        if not _qb_is_paused_state(t_paused):
+            try:
+                qb.start(h)
+            except Exception:
+                pass
+            return False, "暂停任务超时，未执行重命名", {}
+    try:
+        try:
+            fl = qb.files(h) or []
+        except Exception:
+            fl = []
+        detail = {"files": [], "folder": "", "task_name": False}
+        file_warn = ""
+        if not fl:
+            file_warn = "尚未取到任务文件列表，磁盘文件名未同步"
+        else:
+            vids = [f for f in fl
+                    if os.path.splitext(str(f.get("name") or ""))[1].lower() in _VIDEO_EXT]
+            if len(vids) == 1:
+                # 单正片任务：改视频文件名，同目录同基名的字幕 / nfo 跟着改基名
+                main = vids[0]
+                old_path = str(main.get("name") or "")
+                old_dir = os.path.dirname(old_path)
+                old_base, old_ext = os.path.splitext(os.path.basename(old_path))
+                new_file = task_label + (old_ext or "")
+                new_path = f"{old_dir}/{new_file}" if old_dir else new_file
+                if new_path != old_path:
+                    ok_f, msg_f = qb.rename_file(h, old_path, new_path)
+                    if not ok_f:
+                        return False, f"文件改名失败（未改动磁盘与任务名）: {msg_f}", detail
+                    detail["files"].append(f"{os.path.basename(old_path)} → {new_file}")
+                for f in fl:
+                    if f is main:
+                        continue
+                    p2 = str(f.get("name") or "")
+                    if os.path.dirname(p2) != old_dir:
+                        continue
+                    b2, e2 = os.path.splitext(os.path.basename(p2))
+                    if b2 != old_base or not e2 or e2.lower() in _VIDEO_EXT:
+                        continue
+                    np2 = f"{old_dir}/{task_label}{e2}" if old_dir else f"{task_label}{e2}"
+                    if np2 != p2:
+                        ok2, _ = qb.rename_file(h, p2, np2)
+                        if ok2:
+                            detail["files"].append(f"{os.path.basename(p2)} → {task_label}{e2}")
+            else:
+                # 多文件合集：所有文件在同一个根目录下时改根目录名
+                root0 = ""
+                p0 = str(fl[0].get("name") or "")
+                if "/" in p0:
+                    cand = p0.split("/", 1)[0]
+                    all_in = True
+                    for f in fl:
+                        p = str(f.get("name") or "")
+                        if "/" not in p or p.split("/", 1)[0] != cand:
+                            all_in = False
+                            break
+                    if all_in:
+                        root0 = cand
+                if root0 and root0 != task_label:
+                    ok_r, msg_r = qb.rename_folder(h, root0, task_label)
+                    if not ok_r:
+                        return False, f"重命名文件夹失败（未改动磁盘与任务名）: {msg_r}", detail
+                    detail["folder"] = f"{root0} → {task_label}"
+                elif not root0:
+                    file_warn = "多文件任务没有统一目录，仅同步任务名"
+
+        cur_name = str((task or {}).get("name") or "").strip()
+        name_warn = ""
+        if cur_name != task_label:
+            ok_n, msg_n = qb.rename_torrent(h, task_label)
+            if ok_n:
+                detail["task_name"] = True
+            else:
+                name_warn = f"qB 任务名同步失败: {msg_n}"
+
+        parts = []
+        if detail["files"]:
+            parts.append("文件已改名为 " + detail["files"][0].split(" → ", 1)[-1])
+        if detail["folder"]:
+            parts.append(f"文件夹已改名为 {task_label}")
+        if detail["task_name"]:
+            parts.append("qB 任务名已同步")
+        if not parts:
+            parts.append("无需改动")
+        msg = "，".join(parts)
+        if file_warn:
+            msg += f"；{file_warn}"
+        if name_warn:
+            msg += f"；{name_warn}"
+        return True, msg, detail
+    finally:
+        if was_active:
+            ok_r, msg_r = qb.start(h)
+            if not ok_r:
+                log(f"重命名后恢复任务运行失败 [{h[:8]}]: {msg_r}", "WARN", "下载记录")
+
+
 @app.route("/api/torrents/action", methods=["POST"])
 def api_torrents_action():
     """单个下载任务操作：暂停 / 继续 / 删除（可选同时删除文件并清理记录）。"""
@@ -9258,16 +9421,17 @@ def api_torrents_action():
             return jsonify({"ok": False, "msg": "名称不能为空"}), 400
         if len(nm) > 120:
             return jsonify({"ok": False, "msg": "名称最多 120 个字"}), 400
-        meta_cur = task_meta_map().get(h.strip().lower()) or {}
-        if nm == tname or nm == str(meta_cur.get("title") or "").strip():
-            # 改回默认显示名：清掉覆盖记录，恢复默认显示
-            clear_task_alias(h)
-            log(f"重命名下载任务「{label or h[:8]}」→ 恢复默认名称", "INFO", "下载记录")
-            return jsonify({"ok": True, "msg": "已恢复默认名称", "name": nm})
-        if not save_task_alias(h, nm):
-            return jsonify({"ok": False, "msg": "保存名称失败"}), 500
-        log(f"重命名下载任务「{label or h[:8]}」→「{nm}」", "INFO", "下载记录")
-        return jsonify({"ok": True, "msg": f"已重命名为「{nm}」", "name": nm})
+        if re.search(r'[\\/:*?"<>|]', nm):
+            return jsonify({"ok": False, "msg": '名称不能包含 \\ / : * ? " < > | 等字符'}), 400
+        ok, rmsg, _detail = rename_qb_task_sync(qb, h, task, nm)
+        if not ok:
+            return jsonify({"ok": False, "msg": rmsg}), 502
+        save_task_alias(h, nm)
+        skipped = cancel_auto_rename_for_task(h)
+        log(f"重命名下载任务「{label or h[:8]}」→「{nm}」（{rmsg}）"
+            + (f"，跳过 {skipped} 条自动重命名队列" if skipped else ""),
+            "INFO", "下载记录")
+        return jsonify({"ok": True, "msg": rmsg, "name": nm})
 
     if act == "pause":
         ok, msg = qb.stop(h)

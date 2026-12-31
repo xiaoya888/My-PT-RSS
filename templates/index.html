@@ -6523,7 +6523,7 @@ window.addEventListener('hashchange', ()=>{
         <input id="dlRenInput" class="cf-input" type="text" maxlength="120" autocomplete="off"
           placeholder="输入新的显示名称"
           onkeydown="if(event.key==='Enter'){event.preventDefault(); dlRenClose('ok');} else if(event.key==='Escape'){dlRenClose(null);}">
-        <span class="cf-input-note">仅修改下载页显示的名称，不会改动磁盘文件或 qB 任务名。</span>
+        <span class="cf-input-note">将同步修改 qB 任务名和磁盘文件 / 文件夹名，下载中的任务会短暂暂停后自动恢复。</span>
       </div>
     </div>
     <div class="cf-foot">
