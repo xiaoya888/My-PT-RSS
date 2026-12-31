@@ -5951,7 +5951,7 @@ _NOTIFY_CARD_TEMPLATES = {
 
 
 def _feishu_card(title, body, event=None):
-    """飞书消息卡片：彩色标题栏 + 加粗主标题 + 两列字段。"""
+    """飞书消息卡片：彩色标题栏 + 加粗主标题 + 两列字段 + 品牌脚注。"""
     subj = str(title or "").strip() or "My-PT RSS 通知"
     lines = [ln.strip() for ln in str(body or "").splitlines() if ln.strip()]
     head_md = lines[0] if lines else ""
@@ -5984,6 +5984,10 @@ def _feishu_card(title, body, event=None):
                 for k, v in kv
             ],
         })
+    elements.append({
+        "tag": "note",
+        "elements": [{"tag": "plain_text", "content": "My-PT RSS"}],
+    })
     return {
         "config": {"wide_screen_mode": True},
         "header": {
