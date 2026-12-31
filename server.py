@@ -6197,11 +6197,11 @@ def notify_emit(cfg, event, title, body, key=None):
 # 测试通知可选的样例事件：type=episode/collection/movie/sub_done/fail，用真实文案预览卡片效果
 _NOTIFY_SAMPLES = {
     "episode": ("episode", "📺 单集下载完成",
-                "《无上神帝》第 1 季 第 652 集 下载完成\n大小：567.83MB\n清晰度：2160p"),
+                "《无上神帝》第 1 季 第 652 集 下载完成\n大小：567.83MB\n清晰度：2160p\n来源：M-Team\n完成时间：12-31 22:51"),
     "collection": ("collection", "📦 合集下载完成",
-                   "《镇魂街》第 2 季合集已下载并整理完成\n改名：12 个文件\n已更新到第 12 集，继续追更"),
+                   "《镇魂街》第 2 季合集已下载并整理完成\n改名：12 个文件\n已更新到第 12 集，继续追更\n来源：M-Team\n完成时间：12-31 22:51"),
     "movie": ("movie", "🎬 电影下载完成",
-              "《汪汪队立大功大电影3：勇闯恐龙岛》已下载完成\n大小：4.21GB\n清晰度：2160p"),
+              "《汪汪队立大功大电影3：勇闯恐龙岛》已下载完成\n大小：4.21GB\n清晰度：2160p\n来源：M-Team\n完成时间：12-31 22:51"),
     "sub_done": ("sub_done", "🏁 订阅已完结",
                  "《无上神帝》已完结（共 652 集，已追到第 652 集）\n订阅已自动停用"),
     "fail": ("fail", "⚠️ 下载失败",
@@ -6255,6 +6255,7 @@ def _notify_task_maps():
     dl_by_title = {}
     meta = task_meta_map()
     aliases = task_alias_map()
+    sources = task_source_map()
     try:
         conn = db_conn()
         try:
@@ -6288,7 +6289,7 @@ def _notify_task_maps():
             conn.close()
     except Exception:
         pass
-    return batch_hashes, pending, meta, aliases, dl_by_title
+    return batch_hashes, pending, meta, aliases, dl_by_title, sources
 
 
 _QUALITY_RE = re.compile(r"(?i)(?<![a-z0-9])(2160p|1080p|720p|480p|4k|8k)(?![a-z0-9])")
@@ -6341,7 +6342,7 @@ def check_task_completion_notifications(cfg=None, qb=None):
         # 抛给调用方（finish_monitor_loop 已做 5 分钟一次的限频日志）
         raise RuntimeError(str(e))
 
-    batch_hashes, pending, meta_map, aliases, dl_by_title = _notify_task_maps()
+    batch_hashes, pending, meta_map, aliases, dl_by_title, sources = _notify_task_maps()
     subs = {}
     for s in (cfg.get("subscriptions") or []):
         if isinstance(s, dict) and s.get("title"):
@@ -6426,6 +6427,11 @@ def check_task_completion_notifications(cfg=None, qb=None):
         q = _notify_quality(name, display, sub_title)
         if q:
             body_lines.append(f"清晰度：{q}")
+        src = str(sources.get(h) or "").strip()
+        if src:
+            body_lines.append(f"来源：{src}")
+        if done_ts:
+            body_lines.append(f"完成时间：{time.strftime('%m-%d %H:%M', time.localtime(done_ts))}")
         if notify_emit(cfg, event, title_line, "\n".join(body_lines), key=key):
             sent += 1
     return sent
@@ -6492,6 +6498,11 @@ def _notify_collection_done(cfg, sub_title, title, note, season=None, hash_="", 
         if st_line:
             body.append(st_line)
         h = str(hash_ or "").strip().lower()
+        if len(h) == 40:
+            src = str((task_source_map() or {}).get(h) or "").strip()
+            if src:
+                body.append(f"来源：{src}")
+        body.append(f"完成时间：{time.strftime('%m-%d %H:%M')}")
         key = "batch:" + (h if len(h) == 40 else f"{row_id}:{int(time.time())}")
         return notify_emit(cur_cfg, "collection", "📦 合集下载完成", "\n".join(body), key=key)
     except Exception as e:
