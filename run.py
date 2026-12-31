@@ -46,7 +46,7 @@ if __name__ == "__main__":
         reconcile_pack_completions()
     except Exception as e:
         log(f"补标合集订阅完成失败: {e}", "WARN", "启动")
-    log(f"mtrss 已启动 · {len(cfg.get('subscriptions') or [])} 个订阅 · 每 {cfg.get('interval_minutes')} 分钟检查",
+    log(f"My-PT RSS 已启动 · {len(cfg.get('subscriptions') or [])} 个订阅 · 每 {cfg.get('interval_minutes')} 分钟检查",
         "INFO", "启动")
     if not build_rss_sources(cfg):
         log("尚未配置 RSS 源，请在设置页添加", "WARN", "启动")

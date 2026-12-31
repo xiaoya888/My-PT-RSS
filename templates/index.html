@@ -1906,7 +1906,7 @@
               </div>
             </div>
             <p class="hint" style="margin-top:0">API Key 在 qBittorrent 的「设置 → Web UI → API Key」里生成，需要 qB 5.2 以上；默认隐藏，点输入框右侧的眼睛可查看、点复制可复制。qB 任务标签：订阅下载默认用<b>订阅名称</b>（如「斗破苍穹」），单个订阅可在「高级设置 → 标签」里填自己的标签覆盖；手动添加合集/电影时在确认页单独填标签，留空默认用片名/合集名。</p>
-            <p class="hint" style="margin-top:0">地址为什么是 <code>host.docker.internal:8081</code>：mtrss 跑在 Docker 容器里，容器内的 <code>127.0.0.1</code> 是容器自己而不是 NAS；<code>host.docker.internal</code> 是 compose 里通过 <code>extra_hosts: host-gateway</code> 映射的宿主机别名，<code>8081</code> 是 qBittorrent WebUI 在 NAS 上监听的端口。如果 mtrss 用 host 网络部署，可改回 <code>http://127.0.0.1:8081</code>；若和 qB 在同一个 Docker 网络，也可以填 <code>http://qB容器名:8081</code>。改完点右上角「测试连接」确认。</p>
+            <p class="hint" style="margin-top:0">地址为什么是 <code>host.docker.internal:8081</code>：My-PT RSS 跑在 Docker 容器里，容器内的 <code>127.0.0.1</code> 是容器自己而不是 NAS；<code>host.docker.internal</code> 是 compose 里通过 <code>extra_hosts: host-gateway</code> 映射的宿主机别名，<code>8081</code> 是 qBittorrent WebUI 在 NAS 上监听的端口。如果 My-PT RSS 用 host 网络部署，可改回 <code>http://127.0.0.1:8081</code>；若和 qB 在同一个 Docker 网络，也可以填 <code>http://qB容器名:8081</code>。改完点右上角「测试连接」确认。</p>
           </div>
         </div>
 
@@ -5516,8 +5516,8 @@ function dlDeleteDialog(done, name){
     const hard = document.getElementById('dlDelHard');
     if(title) title.textContent = done ? '删除已完成任务' : '删除下载任务';
     if(msg) msg.innerHTML = `${done
-        ? '仅删记录：移除 qBittorrent 任务和 mtrss 下载记录，<b>磁盘文件保留</b>；<br>删除文件：同时删除已下载的文件。'
-        : '将删除 qBittorrent 任务、<b>已下载的文件</b>，并清理 mtrss 下载记录。'}
+        ? '仅删记录：移除 qBittorrent 任务和 My-PT RSS 下载记录，<b>磁盘文件保留</b>；<br>删除文件：同时删除已下载的文件。'
+        : '将删除 qBittorrent 任务、<b>已下载的文件</b>，并清理 My-PT RSS 下载记录。'}
       <span class="dl-del-tip">删除后会自动清理去重记录并恢复订阅（如已完结），以后想重下可以重新下载回来。</span>
       <span class="dl-del-name">${esc(name || '')}</span>`;
     if(soft){
@@ -6425,7 +6425,7 @@ window.addEventListener('hashchange', ()=>{
           <div class="sw on" id="ml_rename" onclick="this.classList.toggle('on')"><i></i></div>
         </div>
         <div class="ml-result" id="ml_result"></div>
-        <p class="hint" style="margin:0">链接会先由 mtrss 经代理取回 <code>.torrent</code> 再上传给 qBittorrent，避免 qB 容器连不上 PT 站。同一粒种子已在 qBittorrent 里时不会重复添加（私有种子重复添加会让 qB 把原任务停掉），如果原任务停在下完之前会自动帮你恢复下载。电影默认套用「剧场版保存路径」模板并按「片名 (年份).ext」自动重命名；合集默认保存到 qBittorrent「保存路径」，保持种子内目录结构不变，开启上面的开关后会在下载完成时按集数重命名合集内的视频（使用设置里的「重命名模板」，如 <code>番剧名 S01E01.mkv</code>）。路径里可用 <code>${title}</code>、<code>${tmdbid}</code>、<code>${year}</code> 等模板变量。</p>
+        <p class="hint" style="margin:0">链接会先由 My-PT RSS 经代理取回 <code>.torrent</code> 再上传给 qBittorrent，避免 qB 容器连不上 PT 站。同一粒种子已在 qBittorrent 里时不会重复添加（私有种子重复添加会让 qB 把原任务停掉），如果原任务停在下完之前会自动帮你恢复下载。电影默认套用「剧场版保存路径」模板并按「片名 (年份).ext」自动重命名；合集默认保存到 qBittorrent「保存路径」，保持种子内目录结构不变，开启上面的开关后会在下载完成时按集数重命名合集内的视频（使用设置里的「重命名模板」，如 <code>番剧名 S01E01.mkv</code>）。路径里可用 <code>${title}</code>、<code>${tmdbid}</code>、<code>${year}</code> 等模板变量。</p>
       </div>
 
       <div class="ml-step" id="mlStepDone" style="display:none">
