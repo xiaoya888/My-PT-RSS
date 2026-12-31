@@ -5941,7 +5941,64 @@ def _notify_reply_err(data, txt, status_code):
     return (t[:160] if t else f"HTTP {status_code}")
 
 
-def _notify_send_channel(name, conf, title, body, timeout=8):
+_NOTIFY_CARD_TEMPLATES = {
+    "episode": "blue",
+    "collection": "violet",
+    "movie": "orange",
+    "sub_done": "green",
+    "fail": "red",
+}
+
+
+def _feishu_card(title, body, event=None):
+    """飞书消息卡片：彩色标题栏 + 加粗主标题 + 两列字段 + 时间脚注。"""
+    subj = str(title or "").strip() or "My-PT RSS 通知"
+    lines = [ln.strip() for ln in str(body or "").splitlines() if ln.strip()]
+    head_md = lines[0] if lines else ""
+    rest = lines[1:] if len(lines) > 1 else []
+    kv, others = [], []
+    for ln in rest:
+        m = re.match(r"^([^：:]{1,8})[：:]\s*(.+)$", ln)
+        if m and len(kv) < 4 and len(m.group(2).strip()) <= 48:
+            kv.append((m.group(1).strip(), m.group(2).strip()))
+        else:
+            others.append(ln)
+    elements = []
+    if head_md:
+        elements.append({
+            "tag": "div",
+            "text": {"tag": "lark_md", "content": "**" + head_md.replace("*", "") + "**"},
+        })
+    if others:
+        elements.append({
+            "tag": "div",
+            "text": {"tag": "lark_md", "content": "\n".join(others)},
+        })
+    if kv:
+        if elements:
+            elements.append({"tag": "hr"})
+        elements.append({
+            "tag": "div",
+            "fields": [
+                {"is_short": True, "text": {"tag": "lark_md", "content": f"**{k}**\n{v}"}}
+                for k, v in kv
+            ],
+        })
+    elements.append({
+        "tag": "note",
+        "elements": [{"tag": "plain_text", "content": "My-PT RSS · " + time.strftime("%m-%d %H:%M")}],
+    })
+    return {
+        "config": {"wide_screen_mode": True},
+        "header": {
+            "title": {"tag": "plain_text", "content": subj},
+            "template": _NOTIFY_CARD_TEMPLATES.get(str(event or ""), "blue"),
+        },
+        "elements": elements,
+    }
+
+
+def _notify_send_channel(name, conf, title, body, timeout=8, event=None):
     """发送单个渠道，返回 (ok, msg)。"""
     subj = str(title or "").strip() or "My-PT RSS 通知"
     text_body = str(body or "").strip()
@@ -5962,24 +6019,42 @@ def _notify_send_channel(name, conf, title, body, timeout=8):
             url = str(conf.get("webhook") or "").strip()
             if not url:
                 return False, "未填写 Webhook 地址"
-            payload = {"msg_type": "text", "content": {"text": text}}
             secret = str(conf.get("secret") or "").strip()
-            if secret:
-                ts = str(int(time.time()))
-                key = f"{ts}\n{secret}".encode("utf-8")
-                sign = base64.b64encode(
-                    hmac.new(key, digestmod=hashlib.sha256).digest()).decode("utf-8")
-                payload["timestamp"] = ts
-                payload["sign"] = sign
-            st, data, txt = _notify_post_json(url, payload, timeout=timeout)
-            ok = False
-            if st == 200 and isinstance(data, dict):
-                code = data.get("code", data.get("StatusCode", -1))
-                try:
-                    ok = int(code) == 0
-                except Exception:
-                    ok = False
-            return ok, ("ok" if ok else _notify_reply_err(data, txt, st))
+
+            def _sign_feishu(pl):
+                if secret:
+                    ts = str(int(time.time()))
+                    key = f"{ts}\n{secret}".encode("utf-8")
+                    sign = base64.b64encode(
+                        hmac.new(key, digestmod=hashlib.sha256).digest()).decode("utf-8")
+                    pl["timestamp"] = ts
+                    pl["sign"] = sign
+                return pl
+
+            def _feishu_ok(st, data):
+                if st == 200 and isinstance(data, dict):
+                    code = data.get("code", data.get("StatusCode", -1))
+                    try:
+                        return int(code) == 0
+                    except Exception:
+                        return False
+                return False
+
+            # 优先发消息卡片（彩色标题栏 + 字段），失败时回退纯文本，保证一定送达
+            card_payload = _sign_feishu({
+                "msg_type": "interactive",
+                "card": _feishu_card(subj, text_body, event),
+            })
+            st, data, txt = _notify_post_json(url, card_payload, timeout=timeout)
+            ok = _feishu_ok(st, data)
+            if ok:
+                return True, "ok"
+            fallback_err = _notify_reply_err(data, txt, st)
+            text_payload = _sign_feishu({"msg_type": "text", "content": {"text": text}})
+            st2, data2, txt2 = _notify_post_json(url, text_payload, timeout=timeout)
+            if _feishu_ok(st2, data2):
+                return True, "ok"
+            return False, fallback_err or _notify_reply_err(data2, txt2, st2)
 
         if name == "pushplus":
             token = str(conf.get("token") or "").strip()
@@ -6033,7 +6108,7 @@ def _notify_send_channel(name, conf, title, body, timeout=8):
         return False, str(e)
 
 
-def _notify_deliver(cfg, title, body, channels=None, force=False):
+def _notify_deliver(cfg, title, body, channels=None, force=False, event=None):
     """同步发送到指定 / 全部已配置渠道，返回每条渠道的结果列表。"""
     n = _norm_notify((cfg or {}).get("notify"))
     if channels is None:
@@ -6044,7 +6119,7 @@ def _notify_deliver(cfg, title, body, channels=None, force=False):
         if not force and not _notify_channel_configured(c, conf):
             continue
         try:
-            ok, msg = _notify_send_channel(c, conf, title, body)
+            ok, msg = _notify_send_channel(c, conf, title, body, event=event)
         except Exception as e:
             ok, msg = False, str(e)
         label = NOTIFY_CHANNEL_LABELS.get(c, c)
@@ -6110,7 +6185,7 @@ def notify_emit(cfg, event, title, body, key=None):
             return False
         threading.Thread(
             target=_notify_deliver,
-            args=(json.loads(json.dumps({"notify": n})), title, body, None, False),
+            args=(json.loads(json.dumps({"notify": n})), title, body, None, False, event),
             daemon=True, name="notify",
         ).start()
         return True
@@ -6192,6 +6267,19 @@ def _notify_task_maps():
     except Exception:
         pass
     return batch_hashes, pending, meta, aliases, dl_by_title
+
+
+_QUALITY_RE = re.compile(r"(?i)(?<![a-z0-9])(2160p|1080p|720p|480p|4k|8k)(?![a-z0-9])")
+_QUALITY_FMT = {"2160p": "2160p", "1080p": "1080p", "720p": "720p", "480p": "480p", "4k": "4K", "8k": "8K"}
+
+
+def _notify_quality(*names):
+    """从任务名 / 种子名里解析清晰度，解析不到返回空串。"""
+    for nm in names:
+        m = _QUALITY_RE.search(str(nm or ""))
+        if m:
+            return _QUALITY_FMT.get(m.group(1).lower(), m.group(1))
+    return ""
 
 
 def _notify_ep_text(ep):
@@ -6313,6 +6401,9 @@ def check_task_completion_notifications(cfg=None, qb=None):
             sz = 0
         if sz > 0:
             body_lines.append(f"大小：{human_size(sz)}")
+        q = _notify_quality(name, display, sub_title)
+        if q:
+            body_lines.append(f"清晰度：{q}")
         if notify_emit(cfg, event, title_line, "\n".join(body_lines), key=key):
             sent += 1
     return sent
