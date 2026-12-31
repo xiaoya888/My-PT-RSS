@@ -1117,6 +1117,23 @@
   .dl-act-btn svg{width:14px; height:14px; display:block; pointer-events:none}
   .dl-act-btn:hover{color:var(--text); border-color:var(--app-border-hover); background:var(--app-surface-hover)}
   .dl-act-btn.is-danger:hover{color:#ef4444; border-color:rgba(239,68,68,.42); background:rgba(239,68,68,.08)}
+  /* 重命名任务弹窗：输入框 + 说明 */
+  .cf-body.cf-body-ren{align-items:center; padding:16px 0 16px}
+  .cf-ren-wrap{flex:1; min-width:0}
+  .cf-input{
+    display:block; width:100%; box-sizing:border-box; height:38px; padding:0 11px;
+    border-radius:9px; border:1px solid var(--app-border);
+    background:var(--fill-light); color:var(--text);
+    font-size:14px; font-family:inherit; outline:none;
+    transition:border-color .15s, box-shadow .15s, background-color .15s;
+  }
+  .cf-input::placeholder{color:var(--dim); opacity:.75}
+  .cf-input:focus{border-color:var(--brand); background:var(--app-surface-strong);
+    box-shadow:0 0 0 3px var(--brand-soft)}
+  [data-theme="dark"] .cf-input{background:rgba(255,255,255,.05); border-color:rgba(255,255,255,.12)}
+  [data-theme="dark"] .cf-input:focus{background:rgba(255,255,255,.08); border-color:var(--brand)}
+  .cf-body .cf-input-note{display:block; margin-top:6px; padding-top:0; font-size:12px; line-height:1.5; color:#9ca3af}
+  [data-theme="dark"] .cf-body .cf-input-note{color:#8b95a5}
   .cf-soft{background:#fff1e8; color:#c2410c}
   .cf-soft:hover{background:#ffe4d3; color:#9a3412}
   [data-theme="dark"] .cf-soft{background:#f9731624; color:#fdba74}
@@ -5023,6 +5040,7 @@ const DL_ICO_EMPTY_WARN = '<svg viewBox="0 0 24 24" fill="none" stroke="currentC
 const DL_ICO_GROUP = '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 6 6 6-6 6"/></svg>';
 const DL_ICO_PAUSE = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M9 5v14"/><path d="M15 5v14"/></svg>';
 const DL_ICO_PLAY = '<svg viewBox="0 0 24 24" fill="currentColor" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"><path d="M8 5.5v13l10.5-6.5L8 5.5Z"/></svg>';
+const DL_ICO_EDIT = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20h4L18.5 9.5l-4-4L4 16v4z"/><path d="M13.5 6.5l4 4"/></svg>';
 const DL_ICO_TRASH = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16"/><path d="M9 7V4.5h6V7"/><path d="M6.5 7l.8 12.5h9.4L17.5 7"/></svg>';
 // 作品分组默认收起；每季单集块默认展开，只记录用户主动折叠的单集块
 let DL_OPEN_GROUPS = new Set();
@@ -5087,6 +5105,8 @@ function dlCleanTitle(name){
   return t || raw;
 }
 function dlDisplayName(it){
+  const custom = String((it && it.display_name) || '').trim();
+  if(custom) return custom;
   const raw = String((it && (it.manual_title || it.name)) || '').trim();
   return (it && it.manual_title) ? raw : dlCleanTitle(raw);
 }
@@ -5098,7 +5118,8 @@ function dlCardHtml(it, hideTags, opts){
   const nameOverride = String(opts.nameOverride || '').trim();
   const pname = nameOverride || dlDisplayName(it);
   const orig = String(it.name || '');
-  const showOrig = !!(it.manual_title && orig && orig !== it.manual_title);
+  const renamed = String(it.display_name || '').trim();
+  const showOrig = !!((renamed || it.manual_title) && orig && orig !== (renamed || it.manual_title));
   const kindBadge = it.is_collection ? '合集' : (it.manual_kind === 'movie' ? String(it.cat || '电影').trim() : '');
   const season = Number(it.season);
   const pnameHasSeason = /第\s*[0-9一二三四五六七八九十百两]+\s*[季部]|Season\s*\d|S\d{1,2}/i.test(pname);
@@ -5131,6 +5152,7 @@ function dlCardHtml(it, hideTags, opts){
   const actionsHtml = done
     ? `<button type="button" class="dl-act-btn is-danger" onclick="dlAskDelete('${hashJs}')" title="删除任务或记录" aria-label="删除任务">${DL_ICO_TRASH}</button>`
     : `<button type="button" class="dl-act-btn" onclick="dlTogglePause('${hashJs}', ${paused ? 'false' : 'true'})" title="${paused ? '继续下载' : '暂停下载'}" aria-label="${paused ? '继续下载' : '暂停下载'}">${paused ? DL_ICO_PLAY : DL_ICO_PAUSE}</button>
+       <button type="button" class="dl-act-btn" onclick="dlAskRename('${hashJs}')" title="重命名任务" aria-label="重命名任务">${DL_ICO_EDIT}</button>
        <button type="button" class="dl-act-btn is-danger" onclick="dlAskDelete('${hashJs}')" title="删除下载任务" aria-label="删除任务">${DL_ICO_TRASH}</button>`;
   return `<article class="dl-card tone-${tone}${done ? ' is-done' : ''}${opts.row ? ' is-row' : ''}">
     <div class="dl-card-head">
@@ -5270,7 +5292,7 @@ function dlRenderGroups(list, items, tab){
     Array.from(DL_CLOSED_EPS).sort(),
     groups.map(g=>[g.key, g.cat, DL_OPEN_GROUPS.has(tab + '|' + g.key) ? 1 : 0,
       g.items.map(it=>[dlKey(it), it.state, dlPct(it.progress), it.size, it.completed,
-        it.is_collection, it.manual_kind, it.manual_title, it.season, it.episode, it.pack_range, it.name, it.tagList, it.group_tag, it.source, it.cat])])
+        it.is_collection, it.manual_kind, it.manual_title, it.display_name, it.season, it.episode, it.pack_range, it.name, it.tagList, it.group_tag, it.source, it.cat])])
   ]);
   if(sig === DL_LIST_SIG) return;
   DL_LIST_SIG = sig;
@@ -5412,7 +5434,59 @@ function prefetchDownloads(){
   if(DL_LOADED || DL_FETCHING || DL_TIMER) return;
   loadDownloads();
 }
-// ---- 单个下载任务操作：暂停 / 继续 / 删除
+// ---- 单个下载任务操作：暂停 / 继续 / 删除 / 重命名
+let _dlRenResolve = null;
+function dlRenameDialog(cur){
+  return new Promise(resolve=>{
+    _dlRenResolve = resolve;
+    const inp = document.getElementById('dlRenInput');
+    if(inp) inp.value = cur || '';
+    const mask = document.getElementById('dlRenMask');
+    if(mask) mask.classList.add('show');
+    setTimeout(()=>{
+      if(!inp) return;
+      try{ inp.focus(); inp.select(); }catch(e){}
+    }, 30);
+  });
+}
+function dlRenClose(choice){
+  const inp = document.getElementById('dlRenInput');
+  const val = inp ? String(inp.value || '').trim() : '';
+  if(choice === 'ok' && !val){
+    toast('名称不能为空', 'err');
+    if(inp) inp.focus();
+    return;
+  }
+  const mask = document.getElementById('dlRenMask');
+  if(mask) mask.classList.remove('show');
+  const r = _dlRenResolve;
+  _dlRenResolve = null;
+  if(r) r(choice === 'ok' ? val : null);
+}
+async function dlAskRename(hash){
+  const it = DL_ITEMS.find(x=>dlKey(x) === hash);
+  if(!it) return;
+  const cur = dlDisplayName(it) || it.name || '';
+  const name = await dlRenameDialog(cur);
+  if(!name || name === cur) return;
+  const prev = it.display_name;
+  // 乐观更新卡片显示，失败时回退
+  it.display_name = name;
+  dlRender();
+  try{
+    const r = await api('/api/torrents/action', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({hash, action: 'rename', name})
+    });
+    if(!r || !r.ok) throw new Error((r && r.msg) || '重命名失败');
+    toast(r.msg || '已重命名', 'ok');
+  }catch(e){
+    it.display_name = prev || '';
+    dlRender();
+    toast('重命名失败: ' + (e && e.message ? e.message : '网络错误'), 'err');
+  }
+  setTimeout(()=>{ if(DL_TIMER) loadDownloads(); }, 500);
+}
 let _dlDelResolve = null;
 function dlTogglePause(hash, pause){
   const it = DL_ITEMS.find(x=>dlKey(x) === hash);
@@ -6431,6 +6505,30 @@ window.addEventListener('hashchange', ()=>{
       <button class="cf-cancel" onclick="dlDelClose(null)">取消</button>
       <button class="cf-soft" id="dlDelSoft" onclick="dlDelClose('soft')">仅删记录</button>
       <button class="cf-ok" id="dlDelHard" onclick="dlDelClose('hard')">删除记录和文件</button>
+    </div>
+  </div>
+</div>
+
+<div class="confirm-mask" id="dlRenMask" onclick="if(event.target===this) dlRenClose(null)">
+  <div class="confirm-box" role="dialog" aria-modal="true" aria-labelledby="dlRenTitle">
+    <div class="cf-head">
+      <h3 id="dlRenTitle">重命名任务</h3>
+      <button class="cf-x" onclick="dlRenClose(null)" aria-label="关闭">✕</button>
+    </div>
+    <div class="cf-body cf-body-ren">
+      <span class="cf-ico" aria-hidden="true">
+        <svg viewBox="0 0 24 24" fill="none" stroke="#e86843" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20h4L18.5 9.5l-4-4L4 16v4z"/><path d="M13.5 6.5l4 4"/></svg>
+      </span>
+      <div class="cf-ren-wrap">
+        <input id="dlRenInput" class="cf-input" type="text" maxlength="120" autocomplete="off"
+          placeholder="输入新的显示名称"
+          onkeydown="if(event.key==='Enter'){event.preventDefault(); dlRenClose('ok');} else if(event.key==='Escape'){dlRenClose(null);}">
+        <span class="cf-input-note">仅修改下载页显示的名称，不会改动磁盘文件或 qB 任务名。</span>
+      </div>
+    </div>
+    <div class="cf-foot">
+      <button class="cf-cancel" onclick="dlRenClose(null)">取消</button>
+      <button class="cf-ok safe" onclick="dlRenClose('ok')">保存</button>
     </div>
   </div>
 </div>

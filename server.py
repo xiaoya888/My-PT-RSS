@@ -455,6 +455,14 @@ def db_conn():
             ts INTEGER
         )"""
     )
+    # 下载任务自定义显示名：只改 mtrss 下载页显示的名字，不动磁盘文件 / qB 任务名。
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS task_alias (
+            hash TEXT PRIMARY KEY,
+            name TEXT,
+            ts INTEGER
+        )"""
+    )
     conn.commit()
     return conn
 
@@ -674,6 +682,60 @@ def save_task_cat(hash_, cat):
             conn.commit()
             return True
         return False
+    except Exception:
+        return False
+    finally:
+        conn.close()
+
+
+def task_alias_map():
+    """返回 {hash(小写): 自定义显示名}。"""
+    out = {}
+    try:
+        conn = db_conn()
+        try:
+            for r in conn.execute("SELECT hash, name FROM task_alias"):
+                h = str(r["hash"] or "").strip().lower()
+                nm = str(r["name"] or "").strip()
+                if len(h) == 40 and nm:
+                    out[h] = nm
+        finally:
+            conn.close()
+    except Exception:
+        pass
+    return out
+
+
+def save_task_alias(hash_, name):
+    """保存下载任务的自定义显示名（hash 小写主键，同一任务反复改名覆盖）。"""
+    h = str(hash_ or "").strip().lower()
+    nm = str(name or "").strip()
+    if len(h) != 40 or not nm:
+        return False
+    conn = db_conn()
+    try:
+        conn.execute(
+            "INSERT OR REPLACE INTO task_alias (hash, name, ts) VALUES (?,?,?)",
+            (h, nm, int(time.time())),
+        )
+        conn.commit()
+        return True
+    except Exception:
+        return False
+    finally:
+        conn.close()
+
+
+def clear_task_alias(hash_):
+    """清除自定义显示名（恢复默认显示）。"""
+    h = str(hash_ or "").strip().lower()
+    if len(h) != 40:
+        return False
+    conn = db_conn()
+    try:
+        conn.execute("DELETE FROM task_alias WHERE lower(hash)=?", (h,))
+        conn.commit()
+        return True
     except Exception:
         return False
     finally:
@@ -1901,6 +1963,7 @@ def purge_torrent_records(hash_, task=None):
             conn.execute("DELETE FROM batch_rename WHERE id=?", (r["id"],))
         conn.execute("DELETE FROM task_meta WHERE lower(hash)=?", (h,))
         conn.execute("DELETE FROM task_source WHERE lower(hash)=?", (h,))
+        conn.execute("DELETE FROM task_alias WHERE lower(hash)=?", (h,))
         conn.commit()
     except Exception as e:
         log(f"清理下载记录失败: {e}", "WARN", "下载记录")
@@ -9055,6 +9118,7 @@ def api_torrents():
 
     col_hashes = manual_collection_hashes()
     meta_map = task_meta_map()
+    alias_map = task_alias_map()
     try:
         backfill_task_sources(cfg, [str(t.get("hash") or "") for t in raw if isinstance(t, dict)])
     except Exception:
@@ -9155,6 +9219,7 @@ def api_torrents():
             "source": source,
             "cat": cat,
             "manual_title": manual_title,
+            "display_name": alias_map.get(hl, ""),
             "manual_kind": manual_kind,
             "season": season,
             "episode": episode,
@@ -9173,7 +9238,7 @@ def api_torrents_action():
     act = str(data.get("action") or "").strip().lower()
     if not h:
         return jsonify({"ok": False, "msg": "缺少任务 hash"}), 400
-    if act not in ("pause", "resume", "delete"):
+    if act not in ("pause", "resume", "delete", "rename"):
         return jsonify({"ok": False, "msg": "未知操作"}), 400
     cfg = load_config()
     qb = QB(cfg.get("qbittorrent") or {})
@@ -9183,6 +9248,26 @@ def api_torrents_action():
     task = qb.torrent(h)
     tname = str((task or {}).get("name") or "").strip()
     label = (tname[:60] + "…") if len(tname) > 60 else tname
+
+    if act == "rename":
+        if not task:
+            return jsonify({"ok": False, "msg": "任务不存在或已删除"}), 404
+        nm = re.sub(r"[\x00-\x1f\x7f]+", " ", str(data.get("name") or ""))
+        nm = re.sub(r"\s+", " ", nm).strip()
+        if not nm:
+            return jsonify({"ok": False, "msg": "名称不能为空"}), 400
+        if len(nm) > 120:
+            return jsonify({"ok": False, "msg": "名称最多 120 个字"}), 400
+        meta_cur = task_meta_map().get(h.strip().lower()) or {}
+        if nm == tname or nm == str(meta_cur.get("title") or "").strip():
+            # 改回默认显示名：清掉覆盖记录，恢复默认显示
+            clear_task_alias(h)
+            log(f"重命名下载任务「{label or h[:8]}」→ 恢复默认名称", "INFO", "下载记录")
+            return jsonify({"ok": True, "msg": "已恢复默认名称", "name": nm})
+        if not save_task_alias(h, nm):
+            return jsonify({"ok": False, "msg": "保存名称失败"}), 500
+        log(f"重命名下载任务「{label or h[:8]}」→「{nm}」", "INFO", "下载记录")
+        return jsonify({"ok": True, "msg": f"已重命名为「{nm}」", "name": nm})
 
     if act == "pause":
         ok, msg = qb.stop(h)
