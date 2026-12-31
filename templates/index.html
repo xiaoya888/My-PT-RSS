@@ -743,6 +743,24 @@
   .rss-add-btn:hover{background:rgba(232,104,67,.2); border-color:rgba(232,104,67,.55)}
   .rss-add-btn svg{width:14px; height:14px; display:block}
 
+  /* 通知推送：事件开关 + 渠道配置 */
+  .notify-ev-grid{display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:10px}
+  .set-switch-row.notify-ev{padding:10px 12px; align-items:flex-start}
+  .notify-ev b{font-size:12.5px; font-weight:650; line-height:1.35}
+  .notify-ev .hint{margin:2px 0 0; font-size:11.5px; line-height:1.45}
+  .notify-ch-list{display:flex; flex-direction:column; gap:10px}
+  .notify-ch{border:1px solid var(--app-border); border-radius:12px; background:var(--fill-lighter); padding:11px 12px; display:flex; flex-direction:column; gap:10px; transition:border-color .16s}
+  .notify-ch:focus-within{border-color:var(--app-border-hover)}
+  .notify-ch-head{display:flex; align-items:flex-start; gap:12px}
+  .notify-ch-head b{display:block; font-size:13px; font-weight:650; line-height:1.4}
+  .notify-ch-head .hint{margin:2px 0 0; font-size:11.5px; line-height:1.45}
+  .notify-ch-head .sw{margin-left:auto}
+  .notify-ch-fields{display:flex; flex-direction:column; gap:9px}
+  .notify-ch-fields input{width:100%; min-width:0; font-size:12.5px}
+  @media(max-width:700px){
+    .notify-ev-grid{grid-template-columns:1fr}
+  }
+
   /* RSS 预览：按来源分标签 */
   .pv-src-wrap{display:flex; align-items:center; gap:8px; margin-bottom:12px; flex-wrap:wrap}
   .pv-src-tabs{max-width:100%; overflow-x:auto; scrollbar-width:none}
@@ -1822,6 +1840,10 @@
         <span class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a15 15 0 0 1 0 18M12 3a15 15 0 0 0 0 18"/></svg></span>
         <span>网络代理</span>
       </button>
+      <button class="set-tab" role="tab" aria-selected="false" data-set-tab="notify" onclick="openSetPanel('notify')">
+        <span class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6.5 9.5a5.5 5.5 0 0 1 11 0c0 6 2.2 7.2 2.2 7.2H4.3s2.2-1.2 2.2-7.2Z"/><path d="M10 20a2.2 2.2 0 0 0 4 0"/></svg></span>
+        <span>通知推送</span>
+      </button>
     </div>
 
     <div id="setPanels">
@@ -2206,6 +2228,136 @@
               <input type="text" id="tmdb_proxy" class="mono" placeholder="http://192.168.1.103:7890" autocomplete="off" spellcheck="false">
             </div>
             <p class="hint" style="margin-top:0">国内网络直连 <code>api.themoviedb.org</code> 会被 DNS 污染，建议填写；RSS 抓取不受此项影响。</p>
+          </div>
+        </div>
+      </div>
+
+      <!-- 通知推送 -->
+      <div class="set-panel" data-sec="notify">
+        <div class="set-card">
+          <div class="set-card-head">
+            <div>
+              <h3 class="set-card-title">通知推送</h3>
+              <p class="set-card-desc">下载完成 / 合集整理完成 / 订阅完结 / 下载失败时推送到手机，可同时启用多个渠道</p>
+            </div>
+            <div class="set-card-actions">
+              <button type="button" id="notifyTestBtn" onclick="testNotify(this)">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M21 3 10.5 13.5"/><path d="M21 3 14.5 21l-4-7.5L3 9.5 21 3Z"/></svg>
+                发送测试
+              </button>
+            </div>
+          </div>
+          <div class="set-fields">
+            <div class="set-switch-row">
+              <div>
+                <b>启用通知推送</b>
+                <p class="hint" style="margin:2px 0 0">总开关。只推送开启之后完成的任务，不会把之前已完成的历史任务刷一遍</p>
+              </div>
+              <div class="sw" id="n_enable" onclick="toggleSwitch(this)" role="switch" aria-checked="false"><i></i></div>
+            </div>
+
+            <div class="set-field">
+              <label>推送事件</label>
+              <div class="notify-ev-grid">
+                <div class="set-switch-row notify-ev">
+                  <div>
+                    <b>合集 / 整季完成</b>
+                    <p class="hint">整理并重命名完成后合并成一条推送</p>
+                  </div>
+                  <div class="sw on" id="n_ev_pack" onclick="toggleSwitch(this)" role="switch" aria-checked="true"><i></i></div>
+                </div>
+                <div class="set-switch-row notify-ev">
+                  <div>
+                    <b>电影下载完成</b>
+                    <p class="hint">电影 / 剧场版任务下载到 100% 时推送</p>
+                  </div>
+                  <div class="sw on" id="n_ev_movie" onclick="toggleSwitch(this)" role="switch" aria-checked="true"><i></i></div>
+                </div>
+                <div class="set-switch-row notify-ev">
+                  <div>
+                    <b>订阅完结 / 恢复追更</b>
+                    <p class="hint">TMDB 判定完结自动停用，或检测到新集重新启用</p>
+                  </div>
+                  <div class="sw on" id="n_ev_sub" onclick="toggleSwitch(this)" role="switch" aria-checked="true"><i></i></div>
+                </div>
+                <div class="set-switch-row notify-ev">
+                  <div>
+                    <b>下载失败提醒</b>
+                    <p class="hint">推送种子失败时提醒，同一集每天最多一条</p>
+                  </div>
+                  <div class="sw on" id="n_ev_fail" onclick="toggleSwitch(this)" role="switch" aria-checked="true"><i></i></div>
+                </div>
+                <div class="set-switch-row notify-ev">
+                  <div>
+                    <b>单集下载完成</b>
+                    <p class="hint">追更番剧每集都推，消息会比较频繁（默认关闭）</p>
+                  </div>
+                  <div class="sw" id="n_ev_ep" onclick="toggleSwitch(this)" role="switch" aria-checked="false"><i></i></div>
+                </div>
+              </div>
+            </div>
+
+            <div class="set-field">
+              <label>推送渠道（可同时启用多个，每个渠道都发一份）</label>
+              <div class="notify-ch-list">
+                <div class="notify-ch">
+                  <div class="notify-ch-head">
+                    <div>
+                      <b>企业微信群机器人</b>
+                      <p class="hint">企业微信群 → 添加群机器人 → 复制 Webhook 地址</p>
+                    </div>
+                    <div class="sw" id="n_wecom_on" onclick="toggleSwitch(this)" role="switch" aria-checked="false"><i></i></div>
+                  </div>
+                  <div class="notify-ch-fields">
+                    <input type="text" id="n_wecom_webhook" class="mono" placeholder="https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=..." autocomplete="off" spellcheck="false">
+                  </div>
+                </div>
+
+                <div class="notify-ch">
+                  <div class="notify-ch-head">
+                    <div>
+                      <b>飞书群机器人</b>
+                      <p class="hint">飞书群 → 设置 → 群机器人 → 添加自定义机器人 → 复制 Webhook 地址</p>
+                    </div>
+                    <div class="sw" id="n_feishu_on" onclick="toggleSwitch(this)" role="switch" aria-checked="false"><i></i></div>
+                  </div>
+                  <div class="notify-ch-fields">
+                    <input type="text" id="n_feishu_webhook" class="mono" placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/..." autocomplete="off" spellcheck="false">
+                    <input type="password" id="n_feishu_secret" class="mono" placeholder="签名校验密钥（可选，未开启签名校验可留空）" autocomplete="off" spellcheck="false">
+                  </div>
+                </div>
+
+                <div class="notify-ch">
+                  <div class="notify-ch-head">
+                    <div>
+                      <b>微信推送 · PushPlus</b>
+                      <p class="hint">微信扫码关注 PushPlus 公众号，在 pushplus.plus 复制个人 Token</p>
+                    </div>
+                    <div class="sw" id="n_pushplus_on" onclick="toggleSwitch(this)" role="switch" aria-checked="false"><i></i></div>
+                  </div>
+                  <div class="notify-ch-fields">
+                    <input type="password" id="n_pushplus_token" class="mono" placeholder="PushPlus Token（32 位）" autocomplete="off" spellcheck="false">
+                  </div>
+                </div>
+
+                <div class="notify-ch">
+                  <div class="notify-ch-head">
+                    <div>
+                      <b>微信推送 · WxPusher</b>
+                      <p class="hint">在 wxpusher.zjiecode.com 创建应用拿 appToken，关注公众号后复制自己的 UID</p>
+                    </div>
+                    <div class="sw" id="n_wxpusher_on" onclick="toggleSwitch(this)" role="switch" aria-checked="false"><i></i></div>
+                  </div>
+                  <div class="notify-ch-fields">
+                    <input type="password" id="n_wxpusher_apptoken" class="mono" placeholder="appToken（AT_ 开头）" autocomplete="off" spellcheck="false">
+                    <input type="text" id="n_wxpusher_uid" class="mono" placeholder="接收者 UID（UID_ 开头，多个用逗号分隔）" autocomplete="off" spellcheck="false">
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div class="rss-test-res" id="notifyTestResult" aria-live="polite"></div>
+            <p class="hint" style="margin-top:0">「发送测试」会直接用当前表单里填的渠道试发一条，不用先保存；保存后正式通知才会生效。推送在后台发送，失败只记日志，不影响下载。企业微信 / 飞书机器人需先在群设置里添加；PushPlus 首次需在公众号里关注并绑定微信。</p>
           </div>
         </div>
       </div>
@@ -3621,6 +3773,28 @@ function applyConfig(c){
   document.getElementById('net_proxy').value = c.proxy || '';
   document.getElementById('tmdb_proxy').value = t.proxy || '';
 
+  const nt = c.notify || {};
+  const nev = nt.events || {};
+  setSwitch('n_enable', !!nt.enabled);
+  setSwitch('n_ev_ep', !!nev.episode);
+  setSwitch('n_ev_pack', nev.collection !== false);
+  setSwitch('n_ev_movie', nev.movie !== false);
+  setSwitch('n_ev_sub', nev.sub_done !== false);
+  setSwitch('n_ev_fail', nev.fail !== false);
+  const nwc = nt.wecom || {}, nfs = nt.feishu || {}, npp = nt.pushplus || {}, nwp = nt.wxpusher || {};
+  setSwitch('n_wecom_on', !!nwc.enabled);
+  document.getElementById('n_wecom_webhook').value = nwc.webhook || '';
+  setSwitch('n_feishu_on', !!nfs.enabled);
+  document.getElementById('n_feishu_webhook').value = nfs.webhook || '';
+  document.getElementById('n_feishu_secret').value = nfs.secret || '';
+  setSwitch('n_pushplus_on', !!npp.enabled);
+  document.getElementById('n_pushplus_token').value = npp.token || '';
+  setSwitch('n_wxpusher_on', !!nwp.enabled);
+  document.getElementById('n_wxpusher_apptoken').value = nwp.app_token || '';
+  document.getElementById('n_wxpusher_uid').value = nwp.uid || '';
+  const ntr = document.getElementById('notifyTestResult');
+  if(ntr){ ntr.className = 'rss-test-res'; ntr.textContent = ''; }
+
   const f = c.filter || {};
   document.getElementById('f_max').value = f.max_size_gb || 0;
   document.getElementById('f_min').value = f.min_size_gb || 0;
@@ -3673,6 +3847,7 @@ async function saveSettings(btn){
       max_per_run: parseInt(document.getElementById('f_maxrun').value)||5,
       exclude_keywords: EXCL_RULES.slice(),
     },
+    notify: collectNotifyForm(),
     subscriptions: collectSubs(),
   };
   if(btn) btn.disabled = true;
@@ -3698,6 +3873,49 @@ async function testQB(){
     const r = await api('/api/test_qb', {method:'POST'});
     toast(r.msg, r.ok?'ok':'err');
   }catch(e){ toast('测试失败: '+e.message, 'err'); }
+}
+
+function collectNotifyForm(){
+  const g = id => { const el = document.getElementById(id); return el ? String(el.value || '').trim() : ''; };
+  return {
+    enabled: swOn('n_enable'),
+    events: {
+      episode: swOn('n_ev_ep'),
+      collection: swOn('n_ev_pack'),
+      movie: swOn('n_ev_movie'),
+      sub_done: swOn('n_ev_sub'),
+      fail: swOn('n_ev_fail'),
+    },
+    wecom: {enabled: swOn('n_wecom_on'), webhook: g('n_wecom_webhook')},
+    feishu: {enabled: swOn('n_feishu_on'), webhook: g('n_feishu_webhook'), secret: g('n_feishu_secret')},
+    pushplus: {enabled: swOn('n_pushplus_on'), token: g('n_pushplus_token')},
+    wxpusher: {enabled: swOn('n_wxpusher_on'), app_token: g('n_wxpusher_apptoken'), uid: g('n_wxpusher_uid')},
+  };
+}
+
+async function testNotify(btn){
+  const box = document.getElementById('notifyTestResult');
+  const setRes = (txt, cls) => {
+    if(!box) return;
+    box.className = 'rss-test-res show' + (cls ? ' ' + cls : '');
+    box.textContent = txt;
+  };
+  if(btn) btn.disabled = true;
+  setRes('正在发送测试通知…', '');
+  try{
+    const r = await api('/api/notify/test', {
+      method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({notify: collectNotifyForm()})
+    });
+    setRes(r.msg || (r.ok ? '测试通知已发送' : '发送失败'), r.ok ? 'ok' : 'err');
+    toast(r.msg || (r.ok ? '测试通知已发送' : '发送失败'), r.ok ? 'ok' : 'err');
+  }catch(e){
+    setRes('测试失败: ' + e.message, 'err');
+    toast('测试失败: ' + e.message, 'err');
+  }finally{
+    if(btn) btn.disabled = false;
+  }
 }
 
 // ---------------- RSS 源：显示/隐藏、复制、测试连接

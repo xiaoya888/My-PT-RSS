@@ -14,6 +14,8 @@ import shutil
 import json
 import time
 import html
+import base64
+import hmac
 import hashlib
 import sqlite3
 import threading
@@ -55,6 +57,7 @@ LOG_SOURCES = {
     "订阅": "mtrss.subscription",
     "配置": "mtrss.config",
     "下载记录": "mtrss.history",
+    "通知": "mtrss.notify",
     "日志": "mtrss.logs",
     "Web": "mtrss.web",
     "系统": "mtrss",
@@ -96,6 +99,27 @@ DEFAULT_CONFIG = {
         "max_per_run": 5,           # 每轮最多推几个
     },
     "subscriptions": [],
+    # 下载完成 / 失败 / 订阅完结后的推送通知（设置页「通知推送」独立配置）
+    "notify": {
+        "enabled": False,
+        # 启用时间（unix 秒）：只推送启用之后完成的任务，避免刚打开就刷一堆历史完成
+        "enabled_at": 0,
+        "events": {
+            "episode": False,      # 单集下载完成（默认关，追更会较频繁）
+            "collection": True,    # 合集 / 整季下载完成
+            "movie": True,         # 电影下载完成
+            "sub_done": True,      # 订阅完结 / 恢复追更
+            "fail": True,          # 下载失败
+        },
+        # 企业微信群机器人
+        "wecom": {"enabled": False, "webhook": ""},
+        # 飞书群机器人（secret 为可选的签名校验密钥）
+        "feishu": {"enabled": False, "webhook": "", "secret": ""},
+        # 微信推送 PushPlus（token 为个人令牌）
+        "pushplus": {"enabled": False, "token": ""},
+        # 微信推送 WxPusher（app_token + 接收者 uid）
+        "wxpusher": {"enabled": False, "app_token": "", "uid": ""},
+    },
 }
 
 # ---------------------------------------------------------------- 路径模板
@@ -296,6 +320,7 @@ def load_config():
     # 旧版全局下载标签已废弃：订阅默认用订阅名、手动添加默认用片名/合集名，各自单独填
     if isinstance(merged.get("qbittorrent"), dict):
         merged["qbittorrent"].pop("tags", None)
+    merged["notify"] = _norm_notify(merged.get("notify"))
     return merged
 
 
@@ -460,6 +485,14 @@ def db_conn():
         """CREATE TABLE IF NOT EXISTS task_alias (
             hash TEXT PRIMARY KEY,
             name TEXT,
+            ts INTEGER
+        )"""
+    )
+    # 通知去重记录：同一事件（任务完成 / 合集整理完成 / 失败提醒）只推送一次
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS notify_log (
+            key TEXT PRIMARY KEY,
+            kind TEXT,
             ts INTEGER
         )"""
     )
@@ -1692,6 +1725,13 @@ def process_batch_renames(cfg=None, qb=None):
                     ep_offset=row.get("ep_offset") or 0)
             except Exception as e:
                 log(f"标记合集订阅完成失败: {e}", "WARN", "订阅")
+            try:
+                _notify_collection_done(
+                    cfg, row.get("sub_title"), title, note,
+                    season=row.get("season"), hash_=h or row.get("hash") or "",
+                    row_id=row.get("id"))
+            except Exception as e:
+                log(f"合集完成通知失败: {e}", "WARN", "通知")
         except Exception as e:
             try:
                 finish_batch_rename(row["id"], False, f"异常: {e}", h)
@@ -3859,6 +3899,13 @@ def sync_tmdb_completed_subs(cfg=None):
             changed_names.append(title)
             log(f"TMDB 显示已完结，订阅自动标记完结：{title}（已追到第 {cur} 集 / 共 {total} 集）",
                 "INFO", "订阅")
+            try:
+                notify_emit(
+                    cfg, "sub_done", "🏁 订阅已完结",
+                    f"《{title}》已完结（共 {total} 集，已追到第 {cur} 集）\n订阅已自动停用",
+                    key=f"subend:{_norm_sub_title(title)}:{s.get('completed_at') or ''}")
+            except Exception:
+                pass
             continue
         if done_flag and auto_flag and not ended:
             # 仅在本季还有未追集数，或未限定季且 TMDB 恢复连载时恢复；同季已完只是出了新一季不算
@@ -3872,6 +3919,13 @@ def sync_tmdb_completed_subs(cfg=None):
                 changed = True
                 changed_names.append(title)
                 log(f"TMDB 显示恢复连载或有新集，订阅自动恢复追更：{title}", "INFO", "订阅")
+                try:
+                    notify_emit(
+                        cfg, "sub_done", "🔄 订阅恢复追更",
+                        f"《{title}》检测到新集 / 恢复连载\n订阅已重新启用",
+                        key=f"subopen:{_norm_sub_title(title)}:{int(time.time())}")
+                except Exception:
+                    pass
     if changed:
         save_config(cfg)
     return changed_names
@@ -5532,6 +5586,10 @@ def run_once(force=False):
             dl_label = _download_log_label(
                 sub_title, tpl_season, episode, is_pack, (pack or {}).get("total"))
             log(f"下载失败{dl_label}：{_brief_err(info)}", "ERROR", "推送")
+            try:
+                _notify_fail(cfg, sub_title, item, info)
+            except Exception:
+                pass
 
     _last_run = time.time()
     msg = (f"本轮完成：推送 {pushed} 个，去重跳过 {dup} 个"
@@ -5695,6 +5753,7 @@ def finish_monitor_loop():
     last_err_log = 0.0
     last_batch_err = 0.0
     last_rename_err = 0.0
+    last_notify_err = 0.0
     while True:
         time.sleep(5)
         try:
@@ -5721,6 +5780,14 @@ def finish_monitor_loop():
             if now - last_batch_err > 300:
                 last_batch_err = now
                 log(f"合集批量重命名检查失败: {e}", "WARN", "重命名")
+        try:
+            _notify_completion_tick(cfg)
+            last_notify_err = 0.0
+        except Exception as e:
+            now = time.time()
+            if now - last_notify_err > 300:
+                last_notify_err = now
+                log(f"完成通知扫描失败: {e}", "WARN", "通知")
         try:
             mode = str((cfg.get("qbittorrent") or {}).get("on_complete") or "none").lower()
             if mode not in ("pause", "limit"):
@@ -5782,6 +5849,565 @@ def scheduler_loop():
             start_run_async()
         except Exception as e:
             log(f"定时任务异常: {e}", "ERROR", "调度")
+
+
+# ---------------------------------------------------------------- 通知推送
+#
+# 支持 4 个渠道：企业微信群机器人 / 飞书群机器人 / 微信推送 PushPlus / 微信推送 WxPusher。
+# 事件：单集完成 / 合集完成 / 电影完成 / 订阅完结·恢复 / 下载失败。
+# 发送在后台线程执行，失败只记日志，不影响下载与重命名主流程；
+# 每个事件用 notify_log 记一笔，task 扫描或重启都不会重复推送。
+
+NOTIFY_CHANNELS = ("wecom", "feishu", "pushplus", "wxpusher")
+NOTIFY_EVENT_KEYS = ("episode", "collection", "movie", "sub_done", "fail")
+NOTIFY_CHANNEL_LABELS = {
+    "wecom": "企业微信机器人",
+    "feishu": "飞书机器人",
+    "pushplus": "微信推送 PushPlus",
+    "wxpusher": "微信推送 WxPusher",
+}
+_PUSHPLUS_URL = "https://www.pushplus.plus/send"
+_WXPUSHER_URL = "https://wxpusher.zjiecode.com/api/send/message"
+
+
+def _norm_notify(raw):
+    """把通知配置补齐成固定结构并去掉首尾空白，避免旧配置缺字段。"""
+    d = json.loads(json.dumps(DEFAULT_CONFIG["notify"]))
+    if not isinstance(raw, dict):
+        return d
+    d["enabled"] = bool(raw.get("enabled"))
+    try:
+        d["enabled_at"] = max(0, int(raw.get("enabled_at") or 0))
+    except Exception:
+        d["enabled_at"] = 0
+    ev = raw.get("events") if isinstance(raw.get("events"), dict) else {}
+    for k in NOTIFY_EVENT_KEYS:
+        if k in ev:
+            d["events"][k] = bool(ev.get(k))
+    for name in NOTIFY_CHANNELS:
+        src = raw.get(name) if isinstance(raw.get(name), dict) else {}
+        for k in list(d[name].keys()):
+            if k == "enabled":
+                d[name][k] = bool(src.get(k))
+            elif k in src:
+                d[name][k] = str(src.get(k) or "").strip()
+    return d
+
+
+def _notify_channel_configured(name, conf):
+    conf = conf if isinstance(conf, dict) else {}
+    if not conf.get("enabled"):
+        return False
+    if name in ("wecom", "feishu"):
+        return bool(str(conf.get("webhook") or "").strip())
+    if name == "pushplus":
+        return bool(str(conf.get("token") or "").strip())
+    if name == "wxpusher":
+        return bool(str(conf.get("app_token") or "").strip()
+                    and str(conf.get("uid") or "").strip())
+    return False
+
+
+def _notify_targets(cfg, n=None):
+    n = n if isinstance(n, dict) else _norm_notify((cfg or {}).get("notify"))
+    if not n.get("enabled"):
+        return []
+    return [c for c in NOTIFY_CHANNELS if _notify_channel_configured(c, n.get(c))]
+
+
+def _notify_post_json(url, payload, timeout=8):
+    """发送 JSON POST。通知服务都是国内直连，显式忽略环境变量代理。"""
+    sess = requests.Session()
+    sess.trust_env = False
+    try:
+        r = sess.post(url, json=payload, timeout=timeout)
+        txt = r.text or ""
+        try:
+            data = r.json()
+        except Exception:
+            data = None
+        return r.status_code, data, txt
+    finally:
+        sess.close()
+
+
+def _notify_reply_err(data, txt, status_code):
+    if isinstance(data, dict):
+        for k in ("errmsg", "msg", "message", "error"):
+            v = str(data.get(k) or "").strip()
+            if v:
+                return v[:160]
+    t = (txt or "").strip()
+    return (t[:160] if t else f"HTTP {status_code}")
+
+
+def _notify_send_channel(name, conf, title, body, timeout=8):
+    """发送单个渠道，返回 (ok, msg)。"""
+    subj = str(title or "").strip() or "My-PT RSS 通知"
+    text_body = str(body or "").strip()
+    text = f"【My-PT RSS】{subj}" + (f"\n{text_body}" if text_body else "")
+    conf = conf if isinstance(conf, dict) else {}
+    try:
+        if name == "wecom":
+            url = str(conf.get("webhook") or "").strip()
+            if not url:
+                return False, "未填写 Webhook 地址"
+            st, data, txt = _notify_post_json(
+                url, {"msgtype": "text", "text": {"content": text}}, timeout=timeout)
+            ok = (st == 200 and isinstance(data, dict)
+                  and int(data.get("errcode", -1)) == 0)
+            return ok, ("ok" if ok else _notify_reply_err(data, txt, st))
+
+        if name == "feishu":
+            url = str(conf.get("webhook") or "").strip()
+            if not url:
+                return False, "未填写 Webhook 地址"
+            payload = {"msg_type": "text", "content": {"text": text}}
+            secret = str(conf.get("secret") or "").strip()
+            if secret:
+                ts = str(int(time.time()))
+                key = f"{ts}\n{secret}".encode("utf-8")
+                sign = base64.b64encode(
+                    hmac.new(key, digestmod=hashlib.sha256).digest()).decode("utf-8")
+                payload["timestamp"] = ts
+                payload["sign"] = sign
+            st, data, txt = _notify_post_json(url, payload, timeout=timeout)
+            ok = False
+            if st == 200 and isinstance(data, dict):
+                code = data.get("code", data.get("StatusCode", -1))
+                try:
+                    ok = int(code) == 0
+                except Exception:
+                    ok = False
+            return ok, ("ok" if ok else _notify_reply_err(data, txt, st))
+
+        if name == "pushplus":
+            token = str(conf.get("token") or "").strip()
+            if not token:
+                return False, "未填写 Token"
+            payload = {
+                "token": token,
+                "title": subj[:100],
+                "content": text_body or subj,
+                "template": "txt",
+            }
+            st, data, txt = _notify_post_json(_PUSHPLUS_URL, payload, timeout=timeout)
+            ok = False
+            if st == 200 and isinstance(data, dict):
+                try:
+                    ok = int(data.get("code")) == 200
+                except Exception:
+                    ok = False
+            return ok, ("ok" if ok else _notify_reply_err(data, txt, st))
+
+        if name == "wxpusher":
+            app_token = str(conf.get("app_token") or "").strip()
+            uid_raw = str(conf.get("uid") or "").strip()
+            if not app_token:
+                return False, "未填写 appToken"
+            uids = [x for x in re.split(r"[,，\s]+", uid_raw) if x]
+            if not uids:
+                return False, "未填写接收者 UID"
+            content = (f"### {subj}\n\n{text_body}" if text_body else f"### {subj}")
+            payload = {
+                "appToken": app_token,
+                "content": content,
+                "summary": subj[:100],
+                "contentType": 3,
+                "uids": uids,
+            }
+            st, data, txt = _notify_post_json(_WXPUSHER_URL, payload, timeout=timeout)
+            ok = False
+            if st == 200 and isinstance(data, dict):
+                if data.get("success") is True:
+                    ok = True
+                else:
+                    try:
+                        ok = int(data.get("code")) == 1000
+                    except Exception:
+                        ok = False
+            return ok, ("ok" if ok else _notify_reply_err(data, txt, st))
+
+        return False, "未知渠道"
+    except Exception as e:
+        return False, str(e)
+
+
+def _notify_deliver(cfg, title, body, channels=None, force=False):
+    """同步发送到指定 / 全部已配置渠道，返回每条渠道的结果列表。"""
+    n = _norm_notify((cfg or {}).get("notify"))
+    if channels is None:
+        channels = [c for c in NOTIFY_CHANNELS if _notify_channel_configured(c, n.get(c))]
+    results = []
+    for c in channels:
+        conf = n.get(c) or {}
+        if not force and not _notify_channel_configured(c, conf):
+            continue
+        try:
+            ok, msg = _notify_send_channel(c, conf, title, body)
+        except Exception as e:
+            ok, msg = False, str(e)
+        label = NOTIFY_CHANNEL_LABELS.get(c, c)
+        results.append({"channel": c, "label": label, "ok": bool(ok), "msg": msg})
+        if ok:
+            log(f"通知已发送（{label}）：{title}", "INFO", "通知")
+        else:
+            log(f"通知发送失败（{label}）：{title} — {str(msg)[:160]}", "WARN", "通知")
+    return results
+
+
+def _notify_seen(key):
+    key = str(key or "").strip()
+    if not key:
+        return False
+    try:
+        conn = db_conn()
+        try:
+            row = conn.execute(
+                "SELECT 1 FROM notify_log WHERE key=?", (key,)).fetchone()
+            return row is not None
+        finally:
+            conn.close()
+    except Exception:
+        return False
+
+
+def _notify_claim(key, kind=""):
+    """占位去重：首次占用返回 True，已存在返回 False。"""
+    key = str(key or "").strip()
+    if not key:
+        return True
+    try:
+        conn = db_conn()
+        try:
+            cur = conn.execute(
+                "INSERT OR IGNORE INTO notify_log (key, kind, ts) VALUES (?,?,?)",
+                (key, str(kind or ""), int(time.time())),
+            )
+            conn.commit()
+            return (cur.rowcount or 0) > 0
+        finally:
+            conn.close()
+    except Exception:
+        return True
+
+
+def notify_emit(cfg, event, title, body, key=None):
+    """按事件开关异步推送一条通知。
+
+    key 非空时同一 key 只会推送一次（任务完成 / 合集整理 / 失败提醒共用）。
+    返回是否真的入队发送。
+    """
+    try:
+        n = _norm_notify((cfg or {}).get("notify"))
+        if not n.get("enabled"):
+            return False
+        if event and not n["events"].get(event):
+            return False
+        if not [c for c in NOTIFY_CHANNELS if _notify_channel_configured(c, n.get(c))]:
+            return False
+        if key and not _notify_claim(key, event or "event"):
+            return False
+        threading.Thread(
+            target=_notify_deliver,
+            args=(json.loads(json.dumps({"notify": n})), title, body, None, False),
+            daemon=True, name="notify",
+        ).start()
+        return True
+    except Exception as e:
+        log(f"通知入队失败: {e}", "WARN", "通知")
+        return False
+
+
+def _notify_test(cfg, notify_raw):
+    """设置页「发送测试通知」：不要求总开关已打开，只看渠道是否填写完整。"""
+    cand = json.loads(json.dumps(cfg or {}))
+    cand["notify"] = _norm_notify(notify_raw if isinstance(notify_raw, dict) else {})
+    n = cand["notify"]
+    channels = [c for c in NOTIFY_CHANNELS if _notify_channel_configured(c, n.get(c))]
+    if not channels:
+        return {"ok": False, "msg": "请先启用并填写至少一个通知渠道（企业微信 / 飞书 / 微信推送）"}
+    results = _notify_deliver(
+        cand, "🔔 测试通知",
+        "这是一条来自 My-PT RSS 的测试消息，收到即表示通知配置成功。",
+        channels=channels, force=True)
+    ok_list = [r for r in results if r["ok"]]
+    if ok_list:
+        names = "、".join(r["label"] for r in ok_list)
+        msg = f"测试通知已发送：{names}"
+        if len(ok_list) < len(results):
+            bad = "；".join(f"{r['label']}：{r['msg']}" for r in results if not r["ok"])
+            msg += f"（失败 — {bad}）"
+        return {"ok": True, "msg": msg[:300], "results": results}
+    bad = "；".join(f"{r['label']}：{r['msg']}" for r in results)
+    return {"ok": False, "msg": ("发送失败：" + bad)[:300], "results": results}
+
+
+_QB_DONE_STATES = {
+    "uploading", "stalledup", "pausedup", "stoppedup", "forcedup",
+    "queuedup", "checkingup", "pauseddl", "stoppeddl",
+}
+_last_notify_scan = 0.0
+_NOTIFY_SCAN_GAP = 10
+
+
+def _notify_task_maps():
+    """一次性读任务完成通知所需的映射：合集hash / 待重命名 / 任务元数据 / 显示名 / 已下载记录。"""
+    batch_hashes = set()
+    pending = {}
+    dl_by_title = {}
+    meta = task_meta_map()
+    aliases = task_alias_map()
+    try:
+        conn = db_conn()
+        try:
+            for r in conn.execute(
+                "SELECT hash FROM batch_rename WHERE hash IS NOT NULL AND hash != ''"
+            ):
+                h = str(r["hash"] or "").strip().lower()
+                if len(h) == 40:
+                    batch_hashes.add(h)
+            for r in conn.execute(
+                "SELECT hash, sub_title, season, episode FROM pending_rename "
+                "WHERE hash IS NOT NULL AND hash != '' ORDER BY ts ASC, id ASC"
+            ):
+                h = str(r["hash"] or "").strip().lower()
+                if len(h) == 40:
+                    pending[h] = {
+                        "sub_title": r["sub_title"] or "",
+                        "season": r["season"],
+                        "episode": r["episode"],
+                    }
+            for r in conn.execute(
+                "SELECT title, sub_title, season, episode FROM downloaded "
+                "WHERE status='ok' AND title IS NOT NULL AND title != '' ORDER BY ts ASC"
+            ):
+                dl_by_title[r["title"]] = {
+                    "sub_title": r["sub_title"] or "",
+                    "season": r["season"],
+                    "episode": r["episode"],
+                }
+        finally:
+            conn.close()
+    except Exception:
+        pass
+    return batch_hashes, pending, meta, aliases, dl_by_title
+
+
+def _notify_ep_text(ep):
+    s = str(ep or "").strip()
+    if not s:
+        return ""
+    try:
+        f = float(s)
+        return str(int(f)) if f.is_integer() else ("%g" % f)
+    except Exception:
+        return s
+
+
+def check_task_completion_notifications(cfg=None, qb=None):
+    """扫描 qB 中刚下载完成的任务并推送通知（由后台线程定期调用）。
+
+    - 合集任务：有批量重命名队列的交给 process_batch_renames 在整理完成后推送，
+      这里跳过；没有队列（关闭自动重命名 / 老任务）才在这里推「合集下载完成」。
+    - 只推送启用通知之后完成的任务（completion_on >= enabled_at），避免打开开关就刷历史。
+    - 每个 hash 只处理一次，记在 notify_log。
+    """
+    try:
+        if cfg is None:
+            cfg = load_config()
+        n = _norm_notify(cfg.get("notify"))
+        if not n.get("enabled"):
+            return 0
+        if not any(n["events"].get(k) for k in ("episode", "collection", "movie")):
+            return 0
+        if not [c for c in NOTIFY_CHANNELS if _notify_channel_configured(c, n.get(c))]:
+            return 0
+        if qb is None:
+            qb = QB(cfg.get("qbittorrent") or {})
+            qb.connect()
+        tasks = qb.list_info() or []
+    except Exception as e:
+        # 抛给调用方（finish_monitor_loop 已做 5 分钟一次的限频日志）
+        raise RuntimeError(str(e))
+
+    batch_hashes, pending, meta_map, aliases, dl_by_title = _notify_task_maps()
+    subs = {}
+    for s in (cfg.get("subscriptions") or []):
+        if isinstance(s, dict) and s.get("title"):
+            subs[_norm_sub_title(s["title"])] = s
+    enabled_at = int(n.get("enabled_at") or 0)
+    sent = 0
+    for t in tasks:
+        if not isinstance(t, dict):
+            continue
+        h = str(t.get("hash") or "").strip().lower()
+        if len(h) != 40:
+            continue
+        state = str(t.get("state") or "").strip().lower()
+        if state not in _QB_DONE_STATES:
+            continue
+        try:
+            prog = float(t.get("progress") or 0)
+        except Exception:
+            prog = 0
+        if prog < 0.999:
+            continue
+        try:
+            done_ts = int(float(t.get("completion_on") or 0))
+        except Exception:
+            done_ts = 0
+        key = "task:" + h
+        if _notify_seen(key):
+            continue
+        if done_ts and enabled_at and done_ts < enabled_at:
+            _notify_claim(key, "skip_old")
+            continue
+        if h in batch_hashes:
+            _notify_claim(key, "skip_batch")
+            continue
+
+        name = str(t.get("name") or "").strip()
+        alias = str(aliases.get(h) or "").strip()
+        display = alias or name
+        meta = meta_map.get(h) or {}
+        pend = pending.get(h) or {}
+        dlrow = dl_by_title.get(name) or {}
+        sub_title = str(pend.get("sub_title") or dlrow.get("sub_title")
+                        or meta.get("title") or "").strip()
+        sub = subs.get(_norm_sub_title(sub_title)) if sub_title and not sub_title.startswith("手动") else None
+        kind = str(meta.get("kind") or "").strip()
+
+        if kind == "movie" or (not kind and sub and sub.get("is_movie")):
+            event = "movie"
+            mtitle = str(meta.get("title") or (sub or {}).get("title") or "").strip() or display
+            title_line = "🎬 电影下载完成"
+            body_lines = [f"《{mtitle}》已下载完成"]
+        elif kind == "collection" or (not kind and sub and sub.get("is_pack")):
+            event = "collection"
+            ctitle = str(meta.get("title") or (sub or {}).get("title") or "").strip() or strip_season_title(display)
+            season = meta.get("season") or (sub or {}).get("season")
+            se_txt = f"第 {int(season)} 季" if _season_int(season) else ""
+            title_line = "📦 合集下载完成"
+            body_lines = [f"《{ctitle}》{se_txt}合集已下载完成"]
+        else:
+            event = "episode"
+            ep = pend.get("episode")
+            if ep in (None, ""):
+                ep = dlrow.get("episode")
+            if ep in (None, ""):
+                title_line = "✅ 下载完成"
+                body_lines = [f"《{display}》已下载完成"]
+            else:
+                season = pend.get("season") or dlrow.get("season") or (sub or {}).get("season")
+                se_txt = f"第 {int(season)} 季 " if _season_int(season) else ""
+                title_line = "📺 单集下载完成"
+                body_lines = [f"《{sub_title or display}》{se_txt}第 {_notify_ep_text(ep)} 集 下载完成"]
+
+        if not n["events"].get(event):
+            _notify_claim(key, "skip_" + event)
+            continue
+        try:
+            sz = int(float(t.get("total_size") or t.get("size") or 0))
+        except Exception:
+            sz = 0
+        if sz > 0:
+            body_lines.append(f"大小：{human_size(sz)}")
+        if notify_emit(cfg, event, title_line, "\n".join(body_lines), key=key):
+            sent += 1
+    return sent
+
+
+def _notify_completion_tick(cfg):
+    """finish_monitor_loop 里的节流入口：每 10 秒扫一次已完成任务。"""
+    global _last_notify_scan
+    n = _norm_notify((cfg or {}).get("notify"))
+    if not n.get("enabled"):
+        return 0
+    if not any(n["events"].get(k) for k in ("episode", "collection", "movie")):
+        return 0
+    now = time.time()
+    if now - _last_notify_scan < _NOTIFY_SCAN_GAP:
+        return 0
+    _last_notify_scan = now
+    return check_task_completion_notifications(cfg)
+
+
+def _notify_sub_state_line(cfg, sub_title, season=None):
+    """合集/电影完成后给通知正文补一句订阅状态（已完结 / 继续追更）。"""
+    key = _norm_sub_title(sub_title)
+    if not key or key.startswith("手动"):
+        return ""
+    for s in ((cfg or {}).get("subscriptions") or []):
+        if not isinstance(s, dict) or s.get("is_movie"):
+            continue
+        if _norm_sub_title(s.get("title")) != key:
+            continue
+        try:
+            if not _sub_season_matches(s, season):
+                continue
+        except Exception:
+            pass
+        if s.get("completed_at") and s.get("enable") is False:
+            fe = s.get("final_episode")
+            return "订阅已完结并停用" + (f"（全 {fe} 集）" if fe else "")
+        ep = s.get("current_episode")
+        if s.get("enable") is not False:
+            return (f"已更新到第 {ep} 集，继续追更" if ep else "继续追更")
+    return ""
+
+
+def _notify_collection_done(cfg, sub_title, title, note, season=None, hash_="", row_id=""):
+    """合集批量重命名完成后推送一条汇总（改用最新配置判断事件与渠道）。"""
+    try:
+        n = _norm_notify((cfg or {}).get("notify"))
+        if not n.get("enabled") or not n["events"].get("collection"):
+            return False
+        try:
+            cur_cfg = load_config()
+            n2 = _norm_notify(cur_cfg.get("notify"))
+            if not n2.get("enabled") or not n2["events"].get("collection"):
+                cur_cfg = cfg
+                n2 = n
+        except Exception:
+            cur_cfg, n2 = cfg, n
+        se_txt = f"第 {int(season)} 季" if _season_int(season) else ""
+        body = [f"《{title}》{se_txt}合集已下载并整理完成"]
+        if note:
+            body.append(str(note))
+        st_line = _notify_sub_state_line(cur_cfg, sub_title, season)
+        if st_line:
+            body.append(st_line)
+        h = str(hash_ or "").strip().lower()
+        key = "batch:" + (h if len(h) == 40 else f"{row_id}:{int(time.time())}")
+        return notify_emit(cur_cfg, "collection", "📦 合集下载完成", "\n".join(body), key=key)
+    except Exception as e:
+        log(f"合集完成通知入队失败: {e}", "WARN", "通知")
+        return False
+
+
+def _notify_fail(cfg, sub_title, item, info):
+    """推送下载失败提醒；同一 guid 每天只提醒一次，避免每轮重试刷屏。"""
+    try:
+        n = _norm_notify((cfg or {}).get("notify"))
+        if not n.get("enabled") or not n["events"].get("fail"):
+            return False
+        item = item or {}
+        day = time.strftime("%Y%m%d")
+        base = str(item.get("guid") or "") or (
+            _norm_sub_title(sub_title) + ":" + str(item.get("title") or ""))
+        key = "fail:" + hashlib.md5(base.encode("utf-8")).hexdigest()[:16] + ":" + day
+        body = [
+            f"《{sub_title or '未知订阅'}》推送下载失败",
+            f"原因：{_brief_err(info)[:200]}",
+        ]
+        it_title = str(item.get("title") or "").strip()
+        if it_title:
+            body.append(f"种子：{it_title[:120]}")
+        return notify_emit(cfg, "fail", "⚠️ 下载失败", "\n".join(body), key=key)
+    except Exception as e:
+        log(f"失败通知入队失败: {e}", "WARN", "通知")
+        return False
 
 
 # ---------------------------------------------------------------- 路由
@@ -5938,6 +6564,8 @@ def api_config():
                 "dup": [a, b],
             }), 400
     for k, v in new_cfg.items():
+        if k == "notify":
+            continue
         if k == "subscriptions":
             cur = cfg.get("subscriptions") or []
             if not v and cur and not new_cfg.get("allow_clear"):
@@ -5977,11 +6605,35 @@ def api_config():
             log(f"RSS 源改名：已同步 {n_sub} 条订阅的来源名（{rename}）",
                 "INFO", "配置")
         rename_task_sources(rename)
+    if "notify" in new_cfg:
+        old_n = _norm_notify(cfg.get("notify"))
+        fresh = _norm_notify(new_cfg.get("notify"))
+        if fresh["enabled"]:
+            # 首次开启（或从关闭重新开启）时记下时间：只推这之后完成的任务
+            if old_n.get("enabled") and old_n.get("enabled_at"):
+                fresh["enabled_at"] = int(old_n["enabled_at"])
+            else:
+                fresh["enabled_at"] = int(time.time())
+        else:
+            fresh["enabled_at"] = 0
+        cfg["notify"] = fresh
     # 代理已分层：RSS 用顶层 proxy，TMDB / 海报用 tmdb.proxy（可单独留空回退全局），
     # 两个字段都按提交值保存，不再清理 tmdb.proxy
     save_config(cfg)
     log("配置已保存", "DEBUG", "配置")
     return jsonify({"ok": True})
+
+
+@app.route("/api/notify/test", methods=["POST"])
+def api_notify_test():
+    """发送测试通知：用设置页当前表单值（不必先保存），验证渠道是否可用。"""
+    body = request.get_json(force=True, silent=True) or {}
+    cfg = load_config()
+    raw = body.get("notify") if isinstance(body, dict) else None
+    res = _notify_test(cfg, raw if isinstance(raw, dict) else (cfg.get("notify") or {}))
+    if not res.get("results") and not res.get("ok"):
+        return jsonify(res), 400
+    return jsonify(res)
 
 
 # ---------------------------------------------------------------- 集数偏移自动识别
