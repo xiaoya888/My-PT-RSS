@@ -6194,18 +6194,40 @@ def notify_emit(cfg, event, title, body, key=None):
         return False
 
 
-def _notify_test(cfg, notify_raw):
-    """设置页「发送测试通知」：不要求总开关已打开，只看渠道是否填写完整。"""
+# 测试通知可选的样例事件：type=episode/collection/movie/sub_done/fail，用真实文案预览卡片效果
+_NOTIFY_SAMPLES = {
+    "episode": ("episode", "📺 单集下载完成",
+                "《无上神帝》第 1 季 第 652 集 下载完成\n大小：567.83MB\n清晰度：2160p"),
+    "collection": ("collection", "📦 合集下载完成",
+                   "《镇魂街》第 2 季合集已下载并整理完成\n改名：12 个文件\n已更新到第 12 集，继续追更"),
+    "movie": ("movie", "🎬 电影下载完成",
+              "《汪汪队立大功大电影3：勇闯恐龙岛》已下载完成\n大小：4.21GB\n清晰度：2160p"),
+    "sub_done": ("sub_done", "🏁 订阅已完结",
+                 "《无上神帝》已完结（共 652 集，已追到第 652 集）\n订阅已自动停用"),
+    "fail": ("fail", "⚠️ 下载失败",
+             "《无上神帝》推送下载失败\n原因：种子链接已失效（HTTP 404）\n种子：[Anime]Supreme God Emperor S01E652 2160p"),
+}
+
+
+def _notify_test(cfg, notify_raw, sample=None):
+    """设置页「发送测试通知」：不要求总开关已打开，只看渠道是否填写完整。
+
+    sample 可指定事件类型（episode/collection/movie/sub_done/fail），用样例文案预览推送效果。
+    """
     cand = json.loads(json.dumps(cfg or {}))
     cand["notify"] = _norm_notify(notify_raw if isinstance(notify_raw, dict) else {})
     n = cand["notify"]
     channels = [c for c in NOTIFY_CHANNELS if _notify_channel_configured(c, n.get(c))]
     if not channels:
         return {"ok": False, "msg": "请先启用并填写至少一个通知渠道（企业微信 / 飞书 / 微信推送）"}
+    smp = _NOTIFY_SAMPLES.get(str(sample or "").strip())
+    if smp:
+        s_event, s_title, s_body = smp
+    else:
+        s_event, s_title = None, "🔔 测试通知"
+        s_body = "这是一条来自 My-PT RSS 的测试消息，收到即表示通知配置成功。"
     results = _notify_deliver(
-        cand, "🔔 测试通知",
-        "这是一条来自 My-PT RSS 的测试消息，收到即表示通知配置成功。",
-        channels=channels, force=True)
+        cand, s_title, s_body, channels=channels, force=True, event=s_event)
     ok_list = [r for r in results if r["ok"]]
     if ok_list:
         names = "、".join(r["label"] for r in ok_list)
@@ -6721,7 +6743,8 @@ def api_notify_test():
     body = request.get_json(force=True, silent=True) or {}
     cfg = load_config()
     raw = body.get("notify") if isinstance(body, dict) else None
-    res = _notify_test(cfg, raw if isinstance(raw, dict) else (cfg.get("notify") or {}))
+    res = _notify_test(cfg, raw if isinstance(raw, dict) else (cfg.get("notify") or {}),
+                       sample=(body.get("sample") if isinstance(body, dict) else None))
     if not res.get("results") and not res.get("ok"):
         return jsonify(res), 400
     return jsonify(res)
