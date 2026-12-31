@@ -757,6 +757,8 @@
   .notify-ch-head .sw{margin-left:auto}
   .notify-ch-fields{display:flex; flex-direction:column; gap:9px}
   .notify-ch-fields input{width:100%; min-width:0; font-size:12.5px}
+  .notify-ch-pick{width:100%; min-width:0; font-size:12.5px; margin-bottom:10px}
+  .notify-ch[hidden]{display:none !important}
   @media(max-width:700px){
     .notify-ev-grid{grid-template-columns:1fr}
   }
@@ -2298,28 +2300,34 @@
             </div>
 
             <div class="set-field">
-              <label>推送渠道（可同时启用多个，每个渠道都发一份）</label>
-              <div class="notify-ch-list">
-                <div class="notify-ch">
+              <label>推送渠道（先在下拉框选渠道，再填写配置；可分别打开开关同时启用多个）</label>
+              <select id="notifyChPick" class="notify-ch-pick" onchange="pickNotifyCh(this.value)" title="选择要配置的渠道">
+                <option value="wecom">企业微信群机器人</option>
+                <option value="feishu" selected>飞书群机器人</option>
+                <option value="pushplus">微信推送 · PushPlus</option>
+                <option value="wxpusher">微信推送 · WxPusher</option>
+              </select>
+              <div class="notify-ch-list" id="notifyChList">
+                <div class="notify-ch" data-ch="wecom" hidden>
                   <div class="notify-ch-head">
                     <div>
                       <b>企业微信群机器人</b>
                       <p class="hint">企业微信群 → 添加群机器人 → 复制 Webhook 地址</p>
                     </div>
-                    <div class="sw" id="n_wecom_on" onclick="toggleSwitch(this)" role="switch" aria-checked="false"><i></i></div>
+                    <div class="sw" id="n_wecom_on" onclick="toggleSwitch(this);syncNotifyChPick()" role="switch" aria-checked="false"><i></i></div>
                   </div>
                   <div class="notify-ch-fields">
                     <input type="text" id="n_wecom_webhook" class="mono" placeholder="https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=..." autocomplete="off" spellcheck="false">
                   </div>
                 </div>
 
-                <div class="notify-ch">
+                <div class="notify-ch" data-ch="feishu">
                   <div class="notify-ch-head">
                     <div>
                       <b>飞书群机器人</b>
                       <p class="hint">飞书群 → 设置 → 群机器人 → 添加自定义机器人 → 复制 Webhook 地址</p>
                     </div>
-                    <div class="sw" id="n_feishu_on" onclick="toggleSwitch(this)" role="switch" aria-checked="false"><i></i></div>
+                    <div class="sw" id="n_feishu_on" onclick="toggleSwitch(this);syncNotifyChPick()" role="switch" aria-checked="false"><i></i></div>
                   </div>
                   <div class="notify-ch-fields">
                     <input type="text" id="n_feishu_webhook" class="mono" placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/..." autocomplete="off" spellcheck="false">
@@ -2327,26 +2335,26 @@
                   </div>
                 </div>
 
-                <div class="notify-ch">
+                <div class="notify-ch" data-ch="pushplus" hidden>
                   <div class="notify-ch-head">
                     <div>
                       <b>微信推送 · PushPlus</b>
                       <p class="hint">微信扫码关注 PushPlus 公众号，在 pushplus.plus 复制个人 Token</p>
                     </div>
-                    <div class="sw" id="n_pushplus_on" onclick="toggleSwitch(this)" role="switch" aria-checked="false"><i></i></div>
+                    <div class="sw" id="n_pushplus_on" onclick="toggleSwitch(this);syncNotifyChPick()" role="switch" aria-checked="false"><i></i></div>
                   </div>
                   <div class="notify-ch-fields">
                     <input type="password" id="n_pushplus_token" class="mono" placeholder="PushPlus Token（32 位）" autocomplete="off" spellcheck="false">
                   </div>
                 </div>
 
-                <div class="notify-ch">
+                <div class="notify-ch" data-ch="wxpusher" hidden>
                   <div class="notify-ch-head">
                     <div>
                       <b>微信推送 · WxPusher</b>
                       <p class="hint">在 wxpusher.zjiecode.com 创建应用拿 appToken，关注公众号后复制自己的 UID</p>
                     </div>
-                    <div class="sw" id="n_wxpusher_on" onclick="toggleSwitch(this)" role="switch" aria-checked="false"><i></i></div>
+                    <div class="sw" id="n_wxpusher_on" onclick="toggleSwitch(this);syncNotifyChPick()" role="switch" aria-checked="false"><i></i></div>
                   </div>
                   <div class="notify-ch-fields">
                     <input type="password" id="n_wxpusher_apptoken" class="mono" placeholder="appToken（AT_ 开头）" autocomplete="off" spellcheck="false">
@@ -3792,6 +3800,11 @@ function applyConfig(c){
   setSwitch('n_wxpusher_on', !!nwp.enabled);
   document.getElementById('n_wxpusher_apptoken').value = nwp.app_token || '';
   document.getElementById('n_wxpusher_uid').value = nwp.uid || '';
+  let nPick = 'feishu';
+  for(const k of ['wecom','feishu','pushplus','wxpusher']){
+    if(swOn('n_' + k + '_on')){ nPick = k; break; }
+  }
+  pickNotifyCh(nPick);
   const ntr = document.getElementById('notifyTestResult');
   if(ntr){ ntr.className = 'rss-test-res'; ntr.textContent = ''; }
 
@@ -3873,6 +3886,29 @@ async function testQB(){
     const r = await api('/api/test_qb', {method:'POST'});
     toast(r.msg, r.ok?'ok':'err');
   }catch(e){ toast('测试失败: '+e.message, 'err'); }
+}
+
+const NOTIFY_CH_NAMES = {
+  wecom: '企业微信群机器人',
+  feishu: '飞书群机器人',
+  pushplus: '微信推送 · PushPlus',
+  wxpusher: '微信推送 · WxPusher',
+};
+function pickNotifyCh(ch){
+  if(!NOTIFY_CH_NAMES[ch]) ch = 'feishu';
+  const pick = document.getElementById('notifyChPick');
+  if(pick && pick.value !== ch) pick.value = ch;
+  document.querySelectorAll('#notifyChList .notify-ch').forEach(el => {
+    el.hidden = el.getAttribute('data-ch') !== ch;
+  });
+  syncNotifyChPick();
+}
+function syncNotifyChPick(){
+  const pick = document.getElementById('notifyChPick');
+  if(!pick) return;
+  [...pick.options].forEach(o => {
+    o.textContent = (NOTIFY_CH_NAMES[o.value] || o.value) + (swOn('n_' + o.value + '_on') ? ' · 已启用' : '');
+  });
 }
 
 function collectNotifyForm(){
