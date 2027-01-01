@@ -38,9 +38,26 @@ PORT = int(os.environ.get("PORT", "7788"))
 # ---------------------------------------------------------------- 日志配置
 # 结构化日志：内存里留最近 LOG_MAX 条供页面查看/筛选，同时落盘 JSONL，
 # 重启后自动从文件恢复（超 2MB 轮转成 .1 只保留一份，避免无限增长）。
-LOG_PATH = os.path.join(DATA_DIR, "mtrss.log")
+LOG_PATH = os.path.join(DATA_DIR, "my-pt-rss.log")
 LOG_MAX = 2000
 LOG_FILE_MAX = 2 * 1024 * 1024
+# 旧版日志文件名（mtrss.log / mtrss.log.1）→ 新名，首次读取日志时自动迁移
+_LEGACY_LOG_FILES = (
+    (os.path.join(DATA_DIR, "mtrss.log"), LOG_PATH),
+    (os.path.join(DATA_DIR, "mtrss.log.1"), LOG_PATH + ".1"),
+)
+
+
+def _migrate_legacy_log_files():
+    """把旧版 mtrss.log 改名为 my-pt-rss.log，只在新文件不存在时搬一次。"""
+    for old, new in _LEGACY_LOG_FILES:
+        try:
+            if os.path.exists(old) and not os.path.exists(new):
+                os.replace(old, new)
+        except OSError:
+            pass
+
+
 LOG_LEVELS = ("DEBUG", "INFO", "WARN", "ERROR")
 # 来源 → logger 标识（页面上来源下方的小字，仿 ani-rss 的「类名 + 线程」）
 LOG_SOURCES = {
@@ -2119,6 +2136,7 @@ def _log_store_ready():
             return
         _log_loaded = True
         try:
+            _migrate_legacy_log_files()
             if not os.path.exists(LOG_PATH):
                 return
             with open(LOG_PATH, "r", encoding="utf-8", errors="replace") as f:
