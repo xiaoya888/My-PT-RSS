@@ -55,4 +55,12 @@ if __name__ == "__main__":
     threading.Thread(target=finish_monitor_loop, daemon=True, name="finish-monitor").start()
     # 后台按 TMDB 完结状态同步订阅（已完结自动标停用 / 恢复连载自动重新启用）
     threading.Thread(target=_startup_tmdb_ended_check, daemon=True, name="tmdb-ended").start()
-    app.run(host="0.0.0.0", port=PORT, threaded=True)
+    # 生产部署用 waitress（纯 Python 的 WSGI 服务器），替代 Flask 内置开发服务器
+    try:
+        from waitress import serve
+    except ImportError:
+        log("未安装 waitress，回退到 Flask 内置服务器（仅适合本地调试）", "WARN", "启动")
+        app.run(host="0.0.0.0", port=PORT, threaded=True)
+    else:
+        log(f"Web 服务监听 0.0.0.0:{PORT}（waitress，16 线程）", "INFO", "启动")
+        serve(app, host="0.0.0.0", port=PORT, threads=16, ident="My-PT-RSS")

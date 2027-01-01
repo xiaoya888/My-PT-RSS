@@ -14,7 +14,7 @@ RUN sed -i 's|dl-cdn.alpinelinux.org|mirrors.aliyun.com|g' /etc/apk/repositories
  && pip install --no-cache-dir --break-system-packages \
         -i https://mirrors.aliyun.com/pypi/simple/ \
         --trusted-host mirrors.aliyun.com \
-        flask==3.0.3 requests==2.32.3 \
+        flask==3.0.3 requests==2.32.3 waitress==3.0.0 \
  && rm -rf /root/.cache
 
 COPY server.py run.py /app/
