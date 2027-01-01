@@ -20,7 +20,7 @@ PT 站 RSS 自动追番 / 追剧工具：订阅 RSS 源 → 用 TMDB 识别片�
 - `docker-compose.yml`：编排文件（按需改一处路径即可）
 - `data/`：首次启动自动生成，放配置 / 历史 / 日志（备份它就等于备份全部数据）
 
-> 镜像名、容器名与 compose 服务名沿用 `mtrss`，是为了兼容已有部署；界面上显示的名称为 **My-PT RSS**。
+> 镜像名为 `my-pt-rss:local`，容器名与 compose 服务名均为 `my-pt-rss`，界面显示名称为 **My-PT RSS**（旧版名为 `mtrss`，升级后数据目录与配置不受影响）。
 
 ## 安装步骤
 
@@ -55,13 +55,14 @@ docker compose up -d --build
 
 ## 注意
 
+- 从旧版 `mtrss` 升级：先删除旧容器（`docker rm -f mtrss`），再按上方步骤执行 `docker compose up -d --build`；`data/` 目录与配置不受影响。
 - 不要把别人的 `data/` 目录拷过去：里面有 RSS 地址、qB 密码、TMDB Key 等个人配置。
 - 数据目录不要用 `docker compose down -v` 以外的方式清理；`data/` 本身建议定期备份。
 - 如果对方机器构建不了（比如无法访问 apk/pip 源），可以在已有镜像的机器上导出镜像再传过去：
   ```bash
-  docker save mtrss:local -o mtrss-local.tar
+  docker save my-pt-rss:local -o my-pt-rss-local.tar
   # 拷到对方机器后
-  docker load -i mtrss-local.tar
+  docker load -i my-pt-rss-local.tar
   ```
-  对方 `docker-compose.yml` 里把 `build: .` 改成 `image: mtrss:local` 即可直接 `docker compose up -d`。
+  对方 `docker-compose.yml` 里把 `build: .` 改成 `image: my-pt-rss:local` 即可直接 `docker compose up -d`。
   注意导出镜像与对方机器 CPU 架构必须一致（x86_64 通用）。

@@ -1,8 +1,8 @@
 services:
-  mtrss:
+  my-pt-rss:
     build: .
-    image: mtrss:local
-    container_name: mtrss
+    image: my-pt-rss:local
+    container_name: my-pt-rss
     restart: always
     ports:
       - "7788:7788"
